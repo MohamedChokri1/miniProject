@@ -21,7 +21,8 @@ bot = commands.Bot(
     command_prefix="!",
     intents=intents,
     help_command=None,
-    case_insensitive=True
+    case_insensitive=True,
+    allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False)
 )
 
 DATA_FILE = 'data.json'
@@ -35,7 +36,7 @@ CHANNELS_FILE    = os.path.join(DATA_DIR, 'channels.json')
 NOTIFIED_FILE    = os.path.join(DATA_DIR, 'notified.json')
 PERMISSIONS_FILE = os.path.join(DATA_DIR, 'permissions.json')
 LOGS_FILE        = os.path.join(DATA_DIR, 'logs.json')
-ROLES_FILE       = os.path.join(DATA_DIR, 'roles.json')  # NEW: role ping mapping
+ROLES_FILE       = os.path.join(DATA_DIR, 'roles.json')
 
 # --- Permission Configuration ---
 OWNER_USERNAME = "evanora0"
@@ -96,8 +97,6 @@ CATEGORY_COMMANDS = {
 RAID_CATEGORIES = {"Mid Raids", "Endgame Raids"}
 
 # --- Role Notification Mapping ---
-# Maps boss category -> short key used for storage + list of default role
-# names to auto-detect in the guild (case-insensitive) if no override is set.
 ROLE_CATEGORIES = {
     "Dragonlord Bosses": {
         "key": "dl",
@@ -543,11 +542,6 @@ def split_embed_lines(lines: List[str], max_chars: int = 4000) -> List[str]:
 # ===========================
 
 def resolve_role_for_category(guild: discord.Guild, category: str) -> Optional[discord.Role]:
-    """
-    Find the role to ping for a given boss category.
-    1) Check manual override stored via !setrole
-    2) Fall back to auto-detecting a role in the guild by common name
-    """
     info = ROLE_CATEGORIES.get(category)
     if not info or not guild:
         return None
@@ -572,7 +566,6 @@ def resolve_role_for_category(guild: discord.Guild, category: str) -> Optional[d
     return None
 
 def get_role_mention_content(guild: discord.Guild, boss_key: str) -> str:
-    """Returns a role mention string (or '') for use as message content."""
     category = CATEGORY_LOOKUP.get(boss_key)
     if not category:
         return ""
@@ -605,7 +598,6 @@ async def check_spawns():
             boss = BOSS_NAME_LOOKUP.get(boss_key)
             if not boss: continue
 
-            # Ensure last_kill is timezone-aware
             if last_kill.tzinfo is None:
                 last_kill = last_kill.replace(tzinfo=discord.utils.utcnow().tzinfo)
 
@@ -631,9 +623,8 @@ async def check_spawns():
                             color=0xffa500, timestamp=now
                         )
                         await channel.send(
-                            content=role_mention if role_mention else None,
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False)
+                            content=role_mention if role_mention else "",
+                            embed=embed
                         )
                         await asyncio.get_event_loop().run_in_executor(None, db_set_notified, key_soon)
                 elif next_spawn <= now <= window_end:
@@ -647,9 +638,8 @@ async def check_spawns():
                             color=0x00ff00, timestamp=now
                         )
                         await channel.send(
-                            content=role_mention if role_mention else None,
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False)
+                            content=role_mention if role_mention else "",
+                            embed=embed
                         )
                         await asyncio.get_event_loop().run_in_executor(None, db_set_notified, key_open)
                 elif now > double_end:
@@ -665,7 +655,6 @@ async def cleanup_loop():
     try:
         cutoff = discord.utils.utcnow() - timedelta(days=30)
 
-        # Remove timers older than 30 days
         timers_data = _read_json(TIMERS_FILE)
         removed_timers = 0
         for guild_id in list(timers_data.keys()):
@@ -685,7 +674,6 @@ async def cleanup_loop():
         if removed_timers:
             _write_json(TIMERS_FILE, timers_data)
 
-        # Remove stale notified keys that don't match any known boss
         notified_data = _read_json(NOTIFIED_FILE)
         stale = [k for k in notified_data if not any(b in k for b in BOSS_NAME_LOOKUP)]
         for k in stale:
@@ -759,11 +747,6 @@ async def list_perms(ctx):
 @bot.command(name="setrole")
 @critical_command()
 async def set_role(ctx, category: str = None, role: discord.Role = None):
-    """
-    Manually map a boss category to a specific role (overrides auto-detection).
-    Usage: !setrole dl @DL
-    Valid categories: dl, edl, midraid, raids
-    """
     valid_map = {
         "dl": "dl", "dragonlord": "dl", "dragonlords": "dl",
         "edl": "edl", "exalted": "edl",
@@ -792,7 +775,6 @@ async def set_role(ctx, category: str = None, role: discord.Role = None):
 @bot.command(name="unsetrole")
 @critical_command()
 async def unset_role(ctx, category: str = None):
-    """Remove a manual role override (falls back to auto-detection by name)."""
     valid_map = {
         "dl": "dl", "dragonlord": "dl", "dragonlords": "dl",
         "edl": "edl", "exalted": "edl",
@@ -818,7 +800,6 @@ async def unset_role(ctx, category: str = None):
 
 @bot.command(name="roles")
 async def show_roles(ctx):
-    """Show which role will be pinged for each category."""
     embed = discord.Embed(title="📢 Notification Roles", color=0x9b59b6)
     display = {
         "Dragonlord Bosses": "DL (Dragonlord)",
@@ -839,13 +820,39 @@ async def show_roles(ctx):
     embed.set_footer(text="Use !setrole <dl|edl|midraid|raids> @role to override")
     await ctx.send(embed=embed)
 
+@bot.command()
+@critical_command()
+async def testping(ctx, category: str = None):
+    """Test if role ping works for a category"""
+    if not category:
+        return await ctx.send("Usage: `!testping dl` or `!testping edl` etc.")
+    
+    category_map = {
+        "dl": "Dragonlord Bosses",
+        "edl": "Exalted Dragonlord Bosses",
+        "midraid": "Mid Raids",
+        "raids": "Endgame Raids"
+    }
+    
+    cat_full = category_map.get(category.lower())
+    if not cat_full:
+        return await ctx.send("Valid categories: `dl`, `edl`, `midraid`, `raids`")
+    
+    role = resolve_role_for_category(ctx.guild, cat_full)
+    if role:
+        await ctx.send(
+            content=f"Test ping for {cat_full}: {role.mention}",
+            embed=discord.Embed(title="🔔 Test Notification", description="If you see this ping, the system works!", color=0x00ff00)
+        )
+    else:
+        await ctx.send(f"❌ No role found for {cat_full}. Use `!setrole {category} @role`")
+
 # ===========================
 #       MAIN COMMANDS
 # ===========================
 
 @bot.command(name="help", aliases=["h", "commands"])
 async def help_cmd(ctx, *, page: str = None):
-    """Optimized help command with clean pages"""
     if is_owner(ctx.author): perm_level = "👑 Owner"
     elif has_allowed_role(ctx.author): perm_level = "🛡️ Mod/Dev"
     elif is_permitted_user(str(ctx.guild.id), str(ctx.author.id)): perm_level = "✅ Permitted"
@@ -971,7 +978,6 @@ async def reload(ctx):
 
 @bot.command()
 async def kill(ctx, *, query: str):
-    """Record a kill with 5-minute duplicate protection."""
     boss = find_boss(query)
     if not boss: return await ctx.send(f"❌ Boss not found: `{query}`")
 
@@ -979,7 +985,6 @@ async def kill(ctx, *, query: str):
     key = boss["name"].lower()
     now = discord.utils.utcnow()
 
-    # === DUPLICATE KILL PROTECTION ===
     try:
         last_kill = await asyncio.get_event_loop().run_in_executor(
             None, db_get_timer, guild_id, key
@@ -1303,7 +1308,6 @@ async def setchannel(ctx):
 async def logs(ctx):
     global logs_cache
     if not logs_cache:
-        # Try to populate from DB on first call
         try:
             logs_cache = await asyncio.get_event_loop().run_in_executor(None, db_get_recent_logs, 200)
         except Exception:
@@ -1316,7 +1320,6 @@ async def logs(ctx):
 @bot.command()
 @critical_command()
 async def backup(ctx):
-    """Download static boss data as a zip."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
         if os.path.exists(DATA_FILE): zf.write(DATA_FILE)
@@ -1332,7 +1335,6 @@ async def backup(ctx):
 async def on_ready():
     print(f'✅ Online: {bot.user}')
     load_spawn_data()
-    # Warm the in-memory log cache from persistent storage
     global logs_cache
     try:
         logs_cache = db_get_recent_logs(200)
