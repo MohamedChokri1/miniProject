@@ -35,6 +35,7 @@ CHANNELS_FILE    = os.path.join(DATA_DIR, 'channels.json')
 NOTIFIED_FILE    = os.path.join(DATA_DIR, 'notified.json')
 PERMISSIONS_FILE = os.path.join(DATA_DIR, 'permissions.json')
 LOGS_FILE        = os.path.join(DATA_DIR, 'logs.json')
+ROLES_FILE       = os.path.join(DATA_DIR, 'roles.json')  # NEW: role ping mapping
 
 # --- Permission Configuration ---
 OWNER_USERNAME = "evanora0"
@@ -93,6 +94,28 @@ CATEGORY_COMMANDS = {
 }
 
 RAID_CATEGORIES = {"Mid Raids", "Endgame Raids"}
+
+# --- Role Notification Mapping ---
+# Maps boss category -> short key used for storage + list of default role
+# names to auto-detect in the guild (case-insensitive) if no override is set.
+ROLE_CATEGORIES = {
+    "Dragonlord Bosses": {
+        "key": "dl",
+        "default_names": ["dl", "dragonlord", "dragonlords", "dragon lord"]
+    },
+    "Exalted Dragonlord Bosses": {
+        "key": "edl",
+        "default_names": ["edl", "exalted", "exalted dragonlord", "exalted dragonlords"]
+    },
+    "Mid Raids": {
+        "key": "midraid",
+        "default_names": ["midraid", "mid raid", "midraids", "mid raids", "midr", "mid"]
+    },
+    "Endgame Raids": {
+        "key": "raids",
+        "default_names": ["raids", "raid", "endgame", "endgame raids"]
+    }
+}
 
 # ===========================
 #   JSON STORAGE HELPERS
@@ -242,6 +265,29 @@ def db_insert_log(message: str):
     if len(data) > 200:
         data = data[-200:]
     _write_json(LOGS_FILE, data)
+
+# --- Role Notification Mapping ---
+
+def db_get_roles(guild_id: str) -> Dict[str, str]:
+    data = _read_json(ROLES_FILE)
+    return data.get(guild_id, {})
+
+def db_set_role(guild_id: str, category_key: str, role_id: str):
+    data = _read_json(ROLES_FILE)
+    if guild_id not in data:
+        data[guild_id] = {}
+    data[guild_id][category_key] = role_id
+    _write_json(ROLES_FILE, data)
+
+def db_remove_role(guild_id: str, category_key: str) -> bool:
+    data = _read_json(ROLES_FILE)
+    if guild_id in data and category_key in data[guild_id]:
+        del data[guild_id][category_key]
+        if not data[guild_id]:
+            del data[guild_id]
+        _write_json(ROLES_FILE, data)
+        return True
+    return False
 
 # ===========================
 #       LOGGING (JSON)
@@ -493,6 +539,47 @@ def split_embed_lines(lines: List[str], max_chars: int = 4000) -> List[str]:
     return chunks
 
 # ===========================
+#   ROLE NOTIFICATION HELPERS
+# ===========================
+
+def resolve_role_for_category(guild: discord.Guild, category: str) -> Optional[discord.Role]:
+    """
+    Find the role to ping for a given boss category.
+    1) Check manual override stored via !setrole
+    2) Fall back to auto-detecting a role in the guild by common name
+    """
+    info = ROLE_CATEGORIES.get(category)
+    if not info or not guild:
+        return None
+
+    guild_id = str(guild.id)
+    try:
+        roles_data = db_get_roles(guild_id)
+    except Exception:
+        roles_data = {}
+
+    role_id = roles_data.get(info["key"])
+    if role_id:
+        role = guild.get_role(int(role_id))
+        if role:
+            return role
+
+    # Auto-detect by name (case-insensitive exact match)
+    for name in info["default_names"]:
+        for r in guild.roles:
+            if r.name.lower() == name.lower():
+                return r
+    return None
+
+def get_role_mention_content(guild: discord.Guild, boss_key: str) -> str:
+    """Returns a role mention string (or '') for use as message content."""
+    category = CATEGORY_LOOKUP.get(boss_key)
+    if not category:
+        return ""
+    role = resolve_role_for_category(guild, category)
+    return role.mention if role else ""
+
+# ===========================
 #     BACKGROUND TASKS
 # ===========================
 
@@ -512,6 +599,7 @@ async def check_spawns():
     for guild_id in active_guilds:
         channel = bot.get_channel(int(all_channels[guild_id]))
         if not channel: continue
+        guild = channel.guild
 
         for boss_key, last_kill in list(all_timers[guild_id].items()):
             boss = BOSS_NAME_LOOKUP.get(boss_key)
@@ -535,22 +623,34 @@ async def check_spawns():
                 if next_spawn - timedelta(minutes=5) <= now < next_spawn:
                     already = await asyncio.get_event_loop().run_in_executor(None, db_is_notified, key_soon)
                     if not already:
+                        role_mention = get_role_mention_content(guild, boss_key)
+                        level = boss.get('level', '?')
                         embed = discord.Embed(
                             title="⚠️ Spawning Soon!",
-                            description=f"**{boss['name']}** in **< 5 minutes!**",
+                            description=f"**{boss['name']}** (Lv.{level}) spawns in **< 5 minutes!**",
                             color=0xffa500, timestamp=now
                         )
-                        await channel.send(embed=embed)
+                        await channel.send(
+                            content=role_mention if role_mention else None,
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False)
+                        )
                         await asyncio.get_event_loop().run_in_executor(None, db_set_notified, key_soon)
                 elif next_spawn <= now <= window_end:
                     already = await asyncio.get_event_loop().run_in_executor(None, db_is_notified, key_open)
                     if not already:
+                        role_mention = get_role_mention_content(guild, boss_key)
+                        level = boss.get('level', '?')
                         embed = discord.Embed(
                             title="🟢 BOSS IS OPEN!",
-                            description=f"**{boss['name']}** has spawned!\nCloses <t:{int(window_end.timestamp())}:R>",
+                            description=f"**{boss['name']}** (Lv.{level}) is open now\nCloses <t:{int(window_end.timestamp())}:R>",
                             color=0x00ff00, timestamp=now
                         )
-                        await channel.send(embed=embed)
+                        await channel.send(
+                            content=role_mention if role_mention else None,
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False)
+                        )
                         await asyncio.get_event_loop().run_in_executor(None, db_set_notified, key_open)
                 elif now > double_end:
                     await asyncio.get_event_loop().run_in_executor(None, db_delete_notified, key_soon)
@@ -653,6 +753,93 @@ async def list_perms(ctx):
     await ctx.send(embed=embed)
 
 # ===========================
+#    ROLE NOTIFICATION COMMANDS
+# ===========================
+
+@bot.command(name="setrole")
+@critical_command()
+async def set_role(ctx, category: str = None, role: discord.Role = None):
+    """
+    Manually map a boss category to a specific role (overrides auto-detection).
+    Usage: !setrole dl @DL
+    Valid categories: dl, edl, midraid, raids
+    """
+    valid_map = {
+        "dl": "dl", "dragonlord": "dl", "dragonlords": "dl",
+        "edl": "edl", "exalted": "edl",
+        "midraid": "midraid", "midr": "midraid", "mid": "midraid", "midraids": "midraid",
+        "raids": "raids", "raid": "raids", "endgame": "raids"
+    }
+    if not category or not role:
+        return await ctx.send(
+            "Usage: `!setrole <category> @role`\n"
+            "Valid categories: `dl`, `edl`, `midraid`, `raids`"
+        )
+    cat_key = valid_map.get(category.lower())
+    if not cat_key:
+        return await ctx.send("❌ Invalid category. Use: `dl`, `edl`, `midraid`, or `raids`")
+
+    try:
+        await asyncio.get_event_loop().run_in_executor(
+            None, db_set_role, str(ctx.guild.id), cat_key, str(role.id)
+        )
+    except Exception as e:
+        return await ctx.send(f"❌ Database error: {e}")
+
+    log_event(f"Role mapping: {cat_key} -> @{role.name} by {ctx.author.name}")
+    await ctx.send(f"✅ **{cat_key.upper()}** notifications will now ping {role.mention}")
+
+@bot.command(name="unsetrole")
+@critical_command()
+async def unset_role(ctx, category: str = None):
+    """Remove a manual role override (falls back to auto-detection by name)."""
+    valid_map = {
+        "dl": "dl", "dragonlord": "dl", "dragonlords": "dl",
+        "edl": "edl", "exalted": "edl",
+        "midraid": "midraid", "midr": "midraid", "mid": "midraid", "midraids": "midraid",
+        "raids": "raids", "raid": "raids", "endgame": "raids"
+    }
+    if not category:
+        return await ctx.send("Usage: `!unsetrole <category>`")
+    cat_key = valid_map.get(category.lower())
+    if not cat_key:
+        return await ctx.send("❌ Invalid category. Use: `dl`, `edl`, `midraid`, or `raids`")
+    try:
+        removed = await asyncio.get_event_loop().run_in_executor(
+            None, db_remove_role, str(ctx.guild.id), cat_key
+        )
+    except Exception as e:
+        return await ctx.send(f"❌ Database error: {e}")
+    if removed:
+        log_event(f"Role override removed: {cat_key} by {ctx.author.name}")
+        await ctx.send(f"🗑️ Override removed for **{cat_key.upper()}**. Will auto-detect by role name now.")
+    else:
+        await ctx.send(f"⚠️ No manual override set for **{cat_key.upper()}**.")
+
+@bot.command(name="roles")
+async def show_roles(ctx):
+    """Show which role will be pinged for each category."""
+    embed = discord.Embed(title="📢 Notification Roles", color=0x9b59b6)
+    display = {
+        "Dragonlord Bosses": "DL (Dragonlord)",
+        "Exalted Dragonlord Bosses": "EDL (Exalted Dragonlord)",
+        "Mid Raids": "Mid Raids",
+        "Endgame Raids": "Endgame Raids"
+    }
+    for category, label in display.items():
+        role = resolve_role_for_category(ctx.guild, category)
+        if role:
+            info = ROLE_CATEGORIES[category]
+            roles_data = db_get_roles(str(ctx.guild.id))
+            source = "manual" if roles_data.get(info["key"]) else "auto-detected"
+            value = f"{role.mention} *({source})*"
+        else:
+            value = "*Not found — create a role or use `!setrole`*"
+        embed.add_field(name=label, value=value, inline=False)
+    embed.set_footer(text="Use !setrole <dl|edl|midraid|raids> @role to override")
+    await ctx.send(embed=embed)
+
+# ===========================
 #       MAIN COMMANDS
 # ===========================
 
@@ -672,7 +859,7 @@ async def help_cmd(ctx, *, page: str = None):
             "fields": [
                 ("⏱️ Timers", "`!help timers` — Kill, view, and set timers", False),
                 ("📋 Lists", "`!help lists` — View categories and spawn data", False),
-                ("⚙️ Config", "`!help config` — Set channels, pings, and more", False),
+                ("⚙️ Config", "`!help config` — Set channels, roles, and more", False),
                 ("🔐 Admin", "`!help admin` — Permissions and management", False),
                 ("Your Access", f"**{perm_level}**", False)
             ],
@@ -711,11 +898,13 @@ async def help_cmd(ctx, *, page: str = None):
             "desc": "Server settings (Admin only)",
             "fields": [
                 ("🔒 !setchannel", "Set current channel for notifications", False),
-                ("🔒 !pingrole @role", "Set role to ping when boss opens", False),
+                ("🔒 !setrole <cat> @role", "Map DL/EDL/midraid/raids to a role\n`!setrole dl @DL`", False),
+                ("🔒 !unsetrole <cat>", "Remove manual role override", False),
+                ("!roles", "Show which role pings for each category", True),
                 ("🔒 !editboss <boss> <time>", "Change base spawn duration", False),
                 ("!backup", "Download boss data as zip", True)
             ],
-            "footer": "Use !perms to manage who can run critical commands"
+            "footer": "If no override is set, the bot auto-detects roles named DL/EDL/MidRaid/Raids"
         },
         "admin": {
             "title": "🔐 Admin & Permissions",
@@ -729,7 +918,7 @@ async def help_cmd(ctx, *, page: str = None):
                 ("🔒 !reload", "Reload boss data from data.json", True),
                 ("🔒 !logs", "View recent bot actions (persisted in /data/logs.json)", True)
             ],
-            "footer": "Critical commands: !set, !clear, !reset, !editboss, !reload, !setchannel"
+            "footer": "Critical commands: !set, !clear, !reset, !editboss, !reload, !setchannel, !setrole"
         }
     }
 
