@@ -1267,10 +1267,16 @@ for cmd_name, info in CATEGORY_COMMANDS.items():
             )
         except Exception:
             guild_timers = {}
+            
         lines = []
         for boss in SPAWN_DATA[cat_name]:
             key = boss["name"].lower()
+            level = boss.get("level", "?")
             last_kill = guild_timers.get(key)
+            
+            spawn_dur = format_time(parse_duration(boss.get("spawn", "0")))
+            window_dur = format_time(parse_duration(boss.get("window", "0")))
+            
             if last_kill is not None:
                 if last_kill.tzinfo is None:
                     last_kill = last_kill.replace(tzinfo=now.tzinfo)
@@ -1280,9 +1286,11 @@ for cmd_name, info in CATEGORY_COMMANDS.items():
                     status = "❌ Error"
             else:
                 status = "❌ No timer"
-            lines.append(f"**{boss['name']}**\n{status}")
+                
+            lines.append(f"**{boss['name']}** (Lv.{level})\n`Spawn: {spawn_dur} | Window: {window_dur}`\n{status}")
+            
         for chunk in split_embed_lines(lines):
-            await ctx.send(embed=discord.Embed(title=f"📋 {cat_name}", description=chunk, color=0x3498db))
+            await ctx.send(embed=discord.Embed(title=f"📋 {cat_name} Status", description=chunk, color=0x3498db))
 
 @bot.command(name='all')
 async def all_cmd(ctx):
