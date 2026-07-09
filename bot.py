@@ -576,7 +576,7 @@ def get_role_mention_content(guild: discord.Guild, boss_key: str) -> str:
 #     BACKGROUND TASKS
 # ===========================
 
-@tasks.loop(seconds=15)
+@tasks.loop(seconds=60)
 async def check_spawns():
     if not SPAWN_DATA: return
     now = discord.utils.utcnow()
