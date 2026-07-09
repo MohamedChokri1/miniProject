@@ -29,18 +29,19 @@ DATA_FILE = 'data.json'
 DATA_DIR = '/data'
 os.makedirs(DATA_DIR, exist_ok=True)
 
+# All timers in one flat file (shared across servers)
 TIMERS_FILE = os.path.join(DATA_DIR, 'timers.json')
 CHANNELS_FILE = os.path.join(DATA_DIR, 'channels.json')
 NOTIFIED_FILE = os.path.join(DATA_DIR, 'notified.json')
 PERMISSIONS_FILE = os.path.join(DATA_DIR, 'permissions.json')
 LOGS_FILE = os.path.join(DATA_DIR, 'logs.json')
 ROLES_FILE = os.path.join(DATA_DIR, 'roles.json')
-CLAIMS_FILE = os.path.join(DATA_DIR, 'claims.json')  # New for boss claiming
+CLAIMS_FILE = os.path.join(DATA_DIR, 'claims.json')
 
 OWNER_USERNAME = "evanora0"
 ALLOWED_ROLES = {"dev", "moderator", "mod", "admin"}
 KILL_COOLDOWN = timedelta(minutes=5)
-CLAIM_DURATION = timedelta(minutes=15)  # Claim expires after 15 minutes
+CLAIM_DURATION = timedelta(minutes=15)
 
 # --- In-Memory Caches ---
 SPAWN_DATA: Optional[Dict] = None
@@ -49,13 +50,15 @@ BOSS_NAME_LOOKUP: Dict[str, dict] = {}
 CATEGORY_LOOKUP: Dict[str, str] = {}
 logs_cache: List[str] = []
 
-# --- Optimized Caches ---
-TIMERS_CACHE: Dict[str, Dict[str, datetime]] = {}
+# SHARED TIMERS - flat structure (no guild_id, just boss_key -> datetime)
+TIMERS_CACHE: Dict[str, datetime] = {}
+
+# Per-server caches
 CHANNELS_CACHE: Dict[str, List[str]] = {}
 NOTIFIED_CACHE: Dict[str, bool] = {}
 ROLES_CACHE: Dict[str, Dict[str, str]] = {}
 PERMS_CACHE: Dict[str, List[str]] = {}
-CLAIMS_CACHE: Dict[str, Dict[str, Tuple[str, datetime]]] = {}  # guild_id -> {boss_key -> (user_id, expiry)}
+CLAIMS_CACHE: Dict[str, Dict[str, Tuple[str, datetime]]] = {}
 
 # --- Boss Data ---
 BOSS_SHORTCUTS = {
@@ -146,9 +149,7 @@ def _write_json(path: str, data) -> bool:
         return False
 
 def _save_timers():
-    data = {gid: {bk: dt.isoformat() for bk, dt in bosses.items()}
-            for gid, bosses in TIMERS_CACHE.items()}
-    _write_json(TIMERS_FILE, data)
+    _write_json(TIMERS_FILE, {k: v.isoformat() for k, v in TIMERS_CACHE.items()})
 
 def _save_channels():
     _write_json(CHANNELS_FILE, CHANNELS_CACHE)
@@ -173,27 +174,26 @@ def _save_claims():
 def load_caches():
     global logs_cache
 
-    # Timers
+    # SHARED TIMERS - load flat structure
     TIMERS_CACHE.clear()
     raw = _read_json(TIMERS_FILE)
-    for gid, bosses in raw.items():
-        if not isinstance(bosses, dict):
-            continue
-        TIMERS_CACHE[gid] = {}
-        for bkey, iso in bosses.items():
+    if isinstance(raw, dict):
+        for bkey, iso in raw.items():
             try:
-                TIMERS_CACHE[gid][bkey] = datetime.fromisoformat(iso)
+                dt = datetime.fromisoformat(iso)
+                TIMERS_CACHE[bkey] = dt
             except Exception:
                 continue
 
     # Channels
     CHANNELS_CACHE.clear()
     raw = _read_json(CHANNELS_FILE)
-    for gid, val in raw.items():
-        if isinstance(val, list):
-            CHANNELS_CACHE[gid] = [str(x) for x in val]
-        elif isinstance(val, str):
-            CHANNELS_CACHE[gid] = [val]  # backward compat
+    if isinstance(raw, dict):
+        for gid, val in raw.items():
+            if isinstance(val, list):
+                CHANNELS_CACHE[gid] = [str(x) for x in val]
+            elif isinstance(val, str):
+                CHANNELS_CACHE[gid] = [val]
 
     # Notified
     NOTIFIED_CACHE.clear()
@@ -225,51 +225,44 @@ def load_caches():
                 except Exception:
                     continue
 
-    # Logs
     try:
         logs_cache = _read_json(LOGS_FILE, default=[])[-200:]
     except Exception:
         logs_cache = []
 
-    print(f"✅ Caches loaded: {sum(len(v) for v in TIMERS_CACHE.values())} timers, "
+    print(f"✅ Caches loaded: {len(TIMERS_CACHE)} shared timers, "
           f"{sum(len(v) for v in CHANNELS_CACHE.values())} channels, "
           f"{len(NOTIFIED_CACHE)} notified, {len(CLAIMS_CACHE)} claims")
 
-# --- Timer Functions ---
-def db_get_timer(guild_id: str, boss_key: str) -> Optional[datetime]:
-    return TIMERS_CACHE.get(guild_id, {}).get(boss_key)
+# ===========================
+#   SHARED TIMER FUNCTIONS (NO guild_id)
+# ===========================
+def db_get_timer(boss_key: str) -> Optional[datetime]:
+    return TIMERS_CACHE.get(boss_key)
 
-def db_get_guild_timers(guild_id: str) -> Dict[str, datetime]:
-    return dict(TIMERS_CACHE.get(guild_id, {}))
+def db_get_all_timers() -> Dict[str, datetime]:
+    return dict(TIMERS_CACHE)
 
-def db_get_all_timers() -> Dict[str, Dict[str, datetime]]:
-    return {gid: dict(b) for gid, b in TIMERS_CACHE.items()}
-
-def db_upsert_timer(guild_id: str, boss_key: str, last_kill: datetime):
-    if guild_id not in TIMERS_CACHE:
-        TIMERS_CACHE[guild_id] = {}
-    TIMERS_CACHE[guild_id][boss_key] = last_kill
+def db_upsert_timer(boss_key: str, last_kill: datetime):
+    TIMERS_CACHE[boss_key] = last_kill
     _save_timers()
 
-def db_delete_timer(guild_id: str, boss_key: str):
-    if guild_id in TIMERS_CACHE and boss_key in TIMERS_CACHE[guild_id]:
-        del TIMERS_CACHE[guild_id][boss_key]
-        if not TIMERS_CACHE[guild_id]:
-            del TIMERS_CACHE[guild_id]
+def db_delete_timer(boss_key: str):
+    if boss_key in TIMERS_CACHE:
+        del TIMERS_CACHE[boss_key]
         _save_timers()
 
-def db_delete_guild_timers(guild_id: str):
-    if guild_id in TIMERS_CACHE:
-        del TIMERS_CACHE[guild_id]
-        _save_timers()
+def db_delete_all_timers():
+    TIMERS_CACHE.clear()
+    _save_timers()
+
+def db_get_guild_timers(guild_id: str) -> Dict[str, datetime]:
+    """Returns shared timers - same for all guilds"""
+    return dict(TIMERS_CACHE)
 
 # --- Channel Functions ---
 def db_get_channels(guild_id: str) -> List[str]:
     return list(CHANNELS_CACHE.get(guild_id, []))
-
-def db_get_channel(guild_id: str) -> Optional[str]:
-    chs = CHANNELS_CACHE.get(guild_id, [])
-    return chs[0] if chs else None
 
 def db_get_all_channels() -> Dict[str, List[str]]:
     return {gid: list(chs) for gid, chs in CHANNELS_CACHE.items()}
@@ -379,6 +372,9 @@ def db_remove_claim(guild_id: str, boss_key: str) -> bool:
         _save_claims()
         return True
     return False
+
+def db_get_all_claims() -> Dict[str, Dict[str, Tuple[str, datetime]]]:
+    return {gid: dict(claims) for gid, claims in CLAIMS_CACHE.items()}
 
 def db_remove_expired_claims():
     now = discord.utils.utcnow()
@@ -690,7 +686,8 @@ async def build_category_embeds(guild: discord.Guild, cat_name: str) -> List[dis
 
     guild_id = str(guild.id)
     is_raid = cat_name in RAID_CATEGORIES
-    guild_timers = TIMERS_CACHE.get(guild_id, {})
+    # Use SHARED timers - same for all guilds
+    all_timers = db_get_all_timers()
     lines = []
 
     for boss in SPAWN_DATA[cat_name]:
@@ -700,7 +697,7 @@ async def build_category_embeds(guild: discord.Guild, cat_name: str) -> List[dis
         spawn_dur = format_time(boss.get("_spawn_td") or parse_duration(boss.get("spawn", "0")))
         window_dur = format_time(boss.get("_window_td") or parse_duration(boss.get("window", "0")))
 
-        last_kill = guild_timers.get(key)
+        last_kill = all_timers.get(key)
         claim_info = ""
         claim = db_get_claim(guild_id, key)
         if claim:
@@ -772,7 +769,8 @@ async def build_single_timer_embed(guild_id: str, boss_key: str) -> discord.Embe
             color=0xe74c3c
         )
 
-    last_kill = TIMERS_CACHE.get(guild_id, {}).get(boss_key)
+    # Get shared timer
+    last_kill = db_get_timer(boss_key)
     if last_kill is None:
         return discord.Embed(
             title=f"❌ No timer for {boss['name']}",
@@ -857,10 +855,9 @@ class BossOpenView(discord.ui.View):
         if not boss:
             return await interaction.response.send_message("❌ Boss not found.", ephemeral=True)
 
-        guild_id = str(interaction.guild.id)
         now = discord.utils.utcnow()
 
-        last_kill = db_get_timer(guild_id, self.boss_key)
+        last_kill = db_get_timer(self.boss_key)
         if last_kill is not None:
             if last_kill.tzinfo is None:
                 last_kill = last_kill.replace(tzinfo=now.tzinfo)
@@ -874,11 +871,12 @@ class BossOpenView(discord.ui.View):
                     ephemeral=True
                 )
 
-        db_upsert_timer(guild_id, self.boss_key, now)
-        db_delete_notified_prefix(f"{guild_id}_{self.boss_key}_")
-        db_remove_claim(guild_id, self.boss_key)  # Remove claim when killed
+        # Update shared timer (affects ALL servers)
+        db_upsert_timer(self.boss_key, now)
+        db_delete_notified_prefix(f"{self.boss_key}_")
+        db_remove_claim(str(interaction.guild.id), self.boss_key)
 
-        log_event(f"Button Kill: {boss['name']} by {interaction.user.name}")
+        log_event(f"Button Kill: {boss['name']} by {interaction.user.name} (global)")
 
         for child in self.children:
             child.disabled = True
@@ -887,14 +885,16 @@ class BossOpenView(discord.ui.View):
             embed = interaction.message.embeds[0]
             embed.color = 0x2ecc71
             embed.add_field(
-                name="✅ Kill Recorded",
-                value=f"Recorded by {interaction.user.mention} at <t:{int(now.timestamp())}:t>",
+                name="✅ Kill Recorded (Global)",
+                value=f"Recorded by {interaction.user.mention} at <t:{int(now.timestamp())}:t>\n"
+                      f"*This affects all servers!*",
                 inline=False
             )
         else:
             embed = discord.Embed(
-                title="✅ Kill Recorded",
-                description=f"**{boss['name']}** recorded by {interaction.user.mention}",
+                title="✅ Kill Recorded (Global)",
+                description=f"**{boss['name']}** recorded by {interaction.user.mention}\n"
+                           f"*This affectes all servers!*",
                 color=0x2ecc71,
                 timestamp=now
             )
@@ -1038,13 +1038,14 @@ async def check_spawns():
         return
 
     now = discord.utils.utcnow()
-    active_guilds = set(TIMERS_CACHE.keys()) & set(CHANNELS_CACHE.keys())
-    notified_dirty = False
 
     # Clean up expired claims
     db_remove_expired_claims()
 
-    for guild_id in active_guilds:
+    notified_dirty = False
+
+    # For each guild with channels
+    for guild_id in list(CHANNELS_CACHE.keys()):
         channel_ids = CHANNELS_CACHE.get(guild_id, [])
         if not channel_ids:
             continue
@@ -1065,15 +1066,16 @@ async def check_spawns():
         if not channels:
             continue
 
-        guild_timers = TIMERS_CACHE.get(guild_id, {})
-        for boss_key, last_kill in list(guild_timers.items()):
+        # Iterate over all SHARED timers
+        for boss_key, last_kill in list(TIMERS_CACHE.items()):
             boss = BOSS_NAME_LOOKUP.get(boss_key)
             if not boss:
                 continue
 
             if last_kill.tzinfo is None:
                 last_kill = last_kill.replace(tzinfo=now.tzinfo)
-                TIMERS_CACHE[guild_id][boss_key] = last_kill
+                TIMERS_CACHE[boss_key] = last_kill
+                _save_timers()
 
             spawn_d = boss.get("_spawn_td") or parse_duration(boss.get("spawn", "0"))
             window_d = boss.get("_window_td") or parse_duration(boss.get("window", "0"))
@@ -1081,6 +1083,7 @@ async def check_spawns():
             window_end = next_spawn + window_d
             double_end = next_spawn + (window_d * 2)
 
+            # Use guild-specific notification keys
             base_key = f"{guild_id}_{boss_key}"
             key_soon = f"{base_key}_soon"
             key_open = f"{base_key}_open"
@@ -1092,7 +1095,7 @@ async def check_spawns():
                         level = boss.get('level', '?')
                         embed = discord.Embed(
                             title="⚠️ Spawning Soon!",
-                            description=f"**{boss['name']}** (Lv.{level}) spawns in **< 5 minutes!**",
+                            description=f"**{boss['name']}** (Lv.{level}) spawns in **< 5 minutes!**\n*Shared across all servers*",
                             color=0xffa500,
                             timestamp=now
                         )
@@ -1128,7 +1131,9 @@ async def check_spawns():
                         level = boss.get('level', '?')
                         embed = discord.Embed(
                             title="🟢 BOSS IS OPEN!",
-                            description=f"**{boss['name']}** (Lv.{level}) is open now\nCloses <t:{int(window_end.timestamp())}:R>",
+                            description=f"**{boss['name']}** (Lv.{level}) is open now\n"
+                                      f"Closes <t:{int(window_end.timestamp())}:R>\n"
+                                      f"*Shared across all servers*",
                             color=0x00ff00,
                             timestamp=now
                         )
@@ -1180,17 +1185,14 @@ async def cleanup_loop():
         cutoff = discord.utils.utcnow() - timedelta(days=30)
         removed = 0
 
-        # Clean timers
-        for gid in list(TIMERS_CACHE.keys()):
-            for bkey in list(TIMERS_CACHE[gid].keys()):
-                dt = TIMERS_CACHE[gid][bkey]
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=cutoff.tzinfo)
-                if dt < cutoff:
-                    del TIMERS_CACHE[gid][bkey]
-                    removed += 1
-            if not TIMERS_CACHE[gid]:
-                del TIMERS_CACHE[gid]
+        # Clean shared timers
+        for bkey in list(TIMERS_CACHE.keys()):
+            dt = TIMERS_CACHE[bkey]
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=cutoff.tzinfo)
+            if dt < cutoff:
+                del TIMERS_CACHE[bkey]
+                removed += 1
 
         if removed:
             _save_timers()
@@ -1382,9 +1384,9 @@ async def help_cmd(ctx, *, page: str = None):
 
     pages = {
         "main": {
-            "title": "📚 Boss Timer Bot",
+            "title": "📚 Boss Timer Bot [Global Timers]",
             "color": 0x2ecc71,
-            "desc": "Track boss spawns with accurate timers, notifications, and statistics!",
+            "desc": "Track boss spawns with SHARED timers across all servers!",
             "fields": [
                 ("⏱️ Timers", "`!help timers` — Kill, view, and set timers", False),
                 ("📋 Lists", "`!help lists` — View categories and spawn data", False),
@@ -1392,22 +1394,22 @@ async def help_cmd(ctx, *, page: str = None):
                 ("🔐 Admin", "`!help admin` — Permissions and management", False),
                 ("Your Access", f"**{perm_level}**", False)
             ],
-            "footer": "Progress: 0% (just killed) → 100% (ready to spawn)"
+            "footer": "⚡ Timers are shared across ALL servers!"
         },
         "timers": {
-            "title": "⏱️ Timer Commands",
+            "title": "⏱️ Timer Commands [Global]",
             "color": 0x3498db,
-            "desc": "Core commands for tracking bosses",
+            "desc": "Core commands for tracking bosses (shared across servers)",
             "fields": [
-                ("!kill <boss>", "Record a kill right now\n`!kill prot`\n⚠️ 5-minute anti-spam protection active", False),
+                ("!kill <boss>", "Record a kill globally\n`!kill prot`\n⚠️ Affects ALL servers!", False),
                 ("!timer <boss>", "View remaining time + progress bar", False),
                 ("!set <boss> <time>", "Set timer (flexible)\n`!set prot 2d 5h 30m`", False),
                 ("!next", "Show upcoming spawns", True),
                 ("!up", "Show currently open bosses", True),
-                ("🔒 !clear <boss>", "Delete one timer", True),
-                ("🔒 !reset", "Delete ALL timers (with confirmation)", True)
+                ("🔒 !clear <boss>", "Delete one timer (affects all)", True),
+                ("🔒 !reset", "Delete ALL timers (affects all)", True)
             ],
-            "footer": "🔒 = Requires permission | Duplicate kills within 5min are rejected"
+            "footer": "⚠️ Kills/timers are SHARED across all servers"
         },
         "lists": {
             "title": "📋 Boss Lists",
@@ -1425,7 +1427,7 @@ async def help_cmd(ctx, *, page: str = None):
         "config": {
             "title": "⚙️ Configuration",
             "color": 0xe67e22,
-            "desc": "Server settings (Admin only)",
+            "desc": "Server settings (Admin only) - per-server",
             "fields": [
                 ("🔒 !setchannel", "Add THIS channel to notifications (run in multiple channels)", False),
                 ("🔒 !removechannel", "Remove THIS or #channel from notifications", False),
@@ -1436,7 +1438,7 @@ async def help_cmd(ctx, *, page: str = None):
                 ("🔒 !editboss <boss> <time>", "Change base spawn duration", False),
                 ("!backup", "Download boss data as zip", True)
             ],
-            "footer": "If no override is set, the bot auto-detects roles named DL/EDL/MidRaid/Raids"
+            "footer": "Channels/roles are per-server. Timers are SHARED globally."
         },
         "admin": {
             "title": "🔐 Admin & Permissions",
@@ -1477,16 +1479,17 @@ async def help_cmd(ctx, *, page: str = None):
 
 @bot.command()
 async def status(ctx):
-    timer_count = len(TIMERS_CACHE.get(str(ctx.guild.id), {}))
+    timer_count = len(TIMERS_CACHE)
     channel_count = len(CHANNELS_CACHE.get(str(ctx.guild.id), []))
     claim_count = len(CLAIMS_CACHE.get(str(ctx.guild.id), {}))
 
-    embed = discord.Embed(title="📊 Bot Status", color=0x1abc9c)
+    embed = discord.Embed(title="📊 Bot Status [Global Timers]", color=0x1abc9c)
     embed.add_field(name="Ping", value=f"{round(bot.latency*1000)}ms", inline=True)
     embed.add_field(name="Bosses", value=str(len(BOSS_NAME_LOOKUP)), inline=True)
     embed.add_field(name="Active Timers", value=str(timer_count), inline=True)
     embed.add_field(name="Alert Channels", value=str(channel_count), inline=True)
     embed.add_field(name="Active Claims", value=str(claim_count), inline=True)
+    embed.add_field(name="🔄 Timers", value="**SHARED** across all servers", inline=False)
 
     access = "👑 Owner" if is_owner(ctx.author) else (
         "🛡️ Mod" if has_allowed_role(ctx.author) else (
@@ -1512,11 +1515,10 @@ async def kill(ctx, *, query: str):
     if not boss:
         return await ctx.send(f"❌ Boss not found: `{query}`")
 
-    guild_id = str(ctx.guild.id)
     key = boss["name"].lower()
     now = discord.utils.utcnow()
 
-    last_kill = db_get_timer(guild_id, key)
+    last_kill = db_get_timer(key)
     if last_kill is not None:
         if last_kill.tzinfo is None:
             last_kill = last_kill.replace(tzinfo=now.tzinfo)
@@ -1529,12 +1531,17 @@ async def kill(ctx, *, query: str):
                 f"Please wait `{format_time(remaining)}` before recording again."
             )
 
-    db_upsert_timer(guild_id, key, now)
-    db_delete_notified_prefix(f"{guild_id}_{key}_")
-    db_remove_claim(guild_id, key)  # Remove claim when killed
+    # Update SHARED timer
+    db_upsert_timer(key, now)
+    db_remove_claim(str(ctx.guild.id), key)
 
-    log_event(f"Kill: {boss['name']} by {ctx.author.name}")
-    await ctx.send(f"✅ Kill recorded: **{boss['name']}** at <t:{int(now.timestamp())}:t>")
+    # Clear notifications for ALL servers
+    for gid in CHANNELS_CACHE:
+        db_delete_notified_prefix(f"{gid}_{key}_")
+
+    log_event(f"Kill: {boss['name']} by {ctx.author.name} (GLOBAL)")
+    await ctx.send(f"✅ Kill recorded **GLOBALLY**: **{boss['name']}** at <t:{int(now.timestamp())}:t>\n"
+                   f"*This timer is now updated for ALL servers!*")
 
 @bot.command(name="set", aliases=["settime", "sett"])
 @critical_command()
@@ -1557,14 +1564,17 @@ async def set_timer(ctx, *, args: str):
     spawn_d = boss.get("_spawn_td") or parse_duration(boss["spawn"])
     fake_kill = (now + desired) - spawn_d
 
-    guild_id = str(ctx.guild.id)
     key = boss["name"].lower()
 
-    db_upsert_timer(guild_id, key, fake_kill)
-    db_delete_notified_prefix(f"{guild_id}_{key}_")
+    # Update SHARED timer
+    db_upsert_timer(key, fake_kill)
 
-    log_event(f"Set: {boss['name']} to {format_time(desired)} by {ctx.author.name}")
-    await ctx.send(f"✅ **{boss['name']}** set to **{format_time(desired)}**")
+    # Clear notifications for ALL servers
+    for gid in CHANNELS_CACHE:
+        db_delete_notified_prefix(f"{gid}_{key}_")
+
+    log_event(f"Set: {boss['name']} to {format_time(desired)} by {ctx.author.name} (GLOBAL)")
+    await ctx.send(f"✅ **{boss['name']}** set to **{format_time(desired)}** (GLOBAL)")
 
 @bot.command()
 async def timer(ctx, *, query: str):
@@ -1575,7 +1585,7 @@ async def timer(ctx, *, query: str):
     guild_id = str(ctx.guild.id)
     key = boss["name"].lower()
 
-    last_kill = db_get_timer(guild_id, key)
+    last_kill = db_get_timer(key)
     if last_kill is None:
         return await ctx.send(f"❌ No timer for **{boss['name']}**. Use `!kill {key}` first.")
 
@@ -1609,20 +1619,19 @@ async def timer(ctx, *, query: str):
                 inline=False
             )
 
+    embed.set_footer(text="Timers are SHARED across all servers")
     await ctx.send(embed=embed)
 
 @bot.command()
 async def next(ctx):
-    guild_id = str(ctx.guild.id)
-    guild_timers = db_get_guild_timers(guild_id)
-
-    if not guild_timers:
+    all_timers = db_get_all_timers()
+    if not all_timers:
         return await ctx.send("❌ No timers set.")
 
     now = discord.utils.utcnow()
     upcoming = []
 
-    for boss_key, last_kill in guild_timers.items():
+    for boss_key, last_kill in all_timers.items():
         boss = BOSS_NAME_LOOKUP.get(boss_key)
         if not boss:
             continue
@@ -1655,11 +1664,10 @@ async def next(ctx):
 
 @bot.command()
 async def up(ctx):
-    guild_id = str(ctx.guild.id)
     now = discord.utils.utcnow()
     open_bosses = []
 
-    for boss_key, last_kill in db_get_guild_timers(guild_id).items():
+    for boss_key, last_kill in db_get_all_timers().items():
         boss = BOSS_NAME_LOOKUP.get(boss_key)
         if not boss:
             continue
@@ -1689,19 +1697,19 @@ async def clear(ctx, *, query: str):
         return await ctx.send(f"❌ Boss not found: `{query}`")
 
     async def do_clear():
-        guild_id = str(ctx.guild.id)
         key = boss["name"].lower()
 
-        if db_get_timer(guild_id, key) is not None:
-            db_delete_timer(guild_id, key)
-            db_delete_notified_prefix(f"{guild_id}_{key}_")
-            db_remove_claim(guild_id, key)  # Remove claim when cleared
-            log_event(f"Clear: {boss['name']} by {ctx.author.name}")
-            return f"🗑️ Deleted **{boss['name']}**"
+        if db_get_timer(key) is not None:
+            db_delete_timer(key)
+            # Clear notifications for ALL servers
+            for gid in CHANNELS_CACHE:
+                db_delete_notified_prefix(f"{gid}_{key}_")
+            log_event(f"Clear: {boss['name']} by {ctx.author.name} (GLOBAL)")
+            return f"🗑️ Deleted **{boss['name']}** (GLOBAL)"
         return f"❌ No timer for **{boss['name']}**"
 
     view = ConfirmView(ctx, do_clear)
-    view.message = await ctx.send(f"Delete timer for **{boss['name']}**?", view=view)
+    view.message = await ctx.send(f"Delete timer for **{boss['name']}**? (Affects ALL servers)", view=view)
     await view.wait()
 
     if view.value is True:
@@ -1716,19 +1724,22 @@ async def clear(ctx, *, query: str):
 @critical_command()
 async def reset(ctx):
     async def do_reset():
-        guild_id = str(ctx.guild.id)
-        count = len(db_get_guild_timers(guild_id))
-        db_delete_guild_timers(guild_id)
-        db_delete_notified_prefix(f"{guild_id}_")
+        count = len(TIMERS_CACHE)
+        db_delete_all_timers()
+        # Clear ALL notifications for ALL servers
+        for gid in CHANNELS_CACHE:
+            for bkey in BOSS_NAME_LOOKUP:
+                db_delete_notified_prefix(f"{gid}_{bkey}_")
         if guild_id in CLAIMS_CACHE:
             del CLAIMS_CACHE[guild_id]
             _save_claims()
         if count > 0:
-            log_event(f"Reset all by {ctx.author.name} ({count})")
-        return f"🗑️ Reset **{count}** timers"
+            log_event(f"Reset all by {ctx.author.name} ({count}) (GLOBAL)")
+        return f"🗑️ Reset **{count}** timers (GLOBAL)"
 
+    guild_id = str(ctx.guild.id)
     view = ConfirmView(ctx, do_reset)
-    view.message = await ctx.send("⚠️ Delete **ALL** timers?", view=view)
+    view.message = await ctx.send("⚠️ Delete **ALL** timers? (Affects ALL servers)", view=view)
     await view.wait()
 
     if view.value is True:
@@ -1783,7 +1794,7 @@ async def claim_boss(ctx, *, query: str):
     key = boss["name"].lower()
 
     # Check if boss is open
-    last_kill = db_get_timer(guild_id, key)
+    last_kill = db_get_timer(key)
     if last_kill is None:
         return await ctx.send(f"❌ No timer for **{boss['name']}**. Use `!kill {key}` first.")
 
@@ -1823,9 +1834,10 @@ async def claim_boss(ctx, *, query: str):
 @bot.command(name="bosses", aliases=["menu", "bossmenu", "categories"])
 async def bosses_menu(ctx):
     embed = discord.Embed(
-        title="📋 Boss Menu",
+        title="📋 Boss Menu [Global Timers]",
         description="Choose a category from the dropdown below.\n\n"
-                   "This menu shows boss level, spawn/window time, live status, and progress bars.",
+                   "This menu shows boss level, spawn/window time, live status, and progress bars.\n"
+                   "⚡ Timers are SHARED across all servers!",
         color=0x5865F2
     )
     embed.set_footer(text="You can still use !dl, !edl, !warden, !frozen, !raids, etc.")
@@ -1918,7 +1930,7 @@ async def list_channels_cmd(ctx):
         mentions.append(c.mention if c else f"`{cid}` (deleted)")
 
     embed = discord.Embed(title="📢 Notification Channels", description="\n".join(mentions), color=0x5865F2)
-    embed.set_footer(text=f"{len(mentions)} channel(s) active")
+    embed.set_footer(text=f"{len(mentions)} channel(s) active. Timers are SHARED globally.")
     await ctx.send(embed=embed)
 
 @bot.command()
