@@ -538,6 +538,317 @@ def split_embed_lines(lines: List[str], max_chars: int = 4000) -> List[str]:
     return chunks
 
 # ===========================
+#   MODERN UI / EMBED HELPERS
+# ===========================
+
+async def build_category_embeds(guild: discord.Guild, cat_name: str) -> List[discord.Embed]:
+    """Build detailed category embeds used by !dl, !warden, dropdown menu, etc."""
+    now = discord.utils.utcnow()
+
+    if not SPAWN_DATA or cat_name not in SPAWN_DATA:
+        return [
+            discord.Embed(
+                title="❌ Category not found",
+                description="This category does not exist in data.json.",
+                color=0xe74c3c
+            )
+        ]
+
+    guild_id = str(guild.id)
+    is_raid = cat_name in RAID_CATEGORIES
+
+    try:
+        guild_timers = await asyncio.get_event_loop().run_in_executor(
+            None, db_get_guild_timers, guild_id
+        )
+    except Exception:
+        guild_timers = {}
+
+    lines = []
+
+    for boss in SPAWN_DATA[cat_name]:
+        key = boss["name"].lower()
+        level = boss.get("level", "?")
+
+        spawn_dur = format_time(parse_duration(boss.get("spawn", "0")))
+        window_dur = format_time(parse_duration(boss.get("window", "0")))
+
+        last_kill = guild_timers.get(key)
+
+        if last_kill is not None:
+            if last_kill.tzinfo is None:
+                last_kill = last_kill.replace(tzinfo=now.tzinfo)
+
+            try:
+                status = get_status(boss, last_kill, now, is_raid)
+
+                spawn_d = parse_duration(boss["spawn"])
+                window_d = parse_duration(boss["window"])
+                next_spawn = last_kill + spawn_d
+                window_end = next_spawn + window_d
+
+                if next_spawn > now:
+                    extra_time = f"Spawns <t:{int(next_spawn.timestamp())}:R>"
+                elif next_spawn <= now <= window_end:
+                    extra_time = f"Closes <t:{int(window_end.timestamp())}:R>"
+                else:
+                    extra_time = "Window passed"
+
+            except Exception:
+                status = "❌ Error"
+                extra_time = "Unable to calculate time"
+        else:
+            status = "❌ No timer"
+            extra_time = "Use `!kill <boss>` or `!set <boss> <time>`"
+
+        lines.append(
+            f"**{boss['name']}** `(Lv.{level})`\n"
+            f"`Spawn: {spawn_dur} | Window: {window_dur}`\n"
+            f"{status}\n"
+            f"🕒 {extra_time}"
+        )
+
+    embeds = []
+    chunks = split_embed_lines(lines, max_chars=3800)
+
+    for index, chunk in enumerate(chunks, start=1):
+        embed = discord.Embed(
+            title=f"📋 {cat_name} Status",
+            description=chunk,
+            color=0x3498db,
+            timestamp=now
+        )
+
+        if len(chunks) > 1:
+            embed.set_footer(text=f"Page {index}/{len(chunks)} | Use !timer <boss> for single boss detail")
+        else:
+            embed.set_footer(text="Use !timer <boss> for single boss detail | Use !kill <boss> to record kill")
+
+        embeds.append(embed)
+
+    return embeds
+
+
+async def build_single_timer_embed(guild_id: str, boss_key: str) -> discord.Embed:
+    """Build a boss timer embed for interaction buttons."""
+    boss = BOSS_NAME_LOOKUP.get(boss_key)
+
+    if not boss:
+        return discord.Embed(
+            title="❌ Boss not found",
+            description="This boss no longer exists in data.json.",
+            color=0xe74c3c
+        )
+
+    try:
+        last_kill = await asyncio.get_event_loop().run_in_executor(
+            None, db_get_timer, guild_id, boss_key
+        )
+    except Exception as e:
+        return discord.Embed(
+            title="❌ Database Error",
+            description=str(e),
+            color=0xe74c3c
+        )
+
+    if last_kill is None:
+        return discord.Embed(
+            title=f"❌ No timer for {boss['name']}",
+            description=f"Use `!kill {boss['name'].lower()}` first.",
+            color=0xe74c3c
+        )
+
+    now = discord.utils.utcnow()
+
+    if last_kill.tzinfo is None:
+        last_kill = last_kill.replace(tzinfo=now.tzinfo)
+
+    progress, remaining, next_spawn = get_spawn_progress(boss, last_kill, now)
+
+    level = boss.get("level", "?")
+    embed = discord.Embed(color=0x3498db, timestamp=now)
+
+    if remaining.total_seconds() > 0:
+        bar = make_progress_bar(progress)
+        embed.title = f"⏳ {boss['name']} `(Lv.{level})`"
+        embed.description = (
+            f"**{format_time(remaining)}** until spawn\n"
+            f"{bar}\n"
+            f"Spawns <t:{int(next_spawn.timestamp())}:R>"
+        )
+    else:
+        window_prog, window_left, window_end = get_window_progress(boss, next_spawn, now)
+        bar = make_progress_bar(window_prog)
+        embed.title = f"🟢 {boss['name']} `(Lv.{level})` is OPEN!"
+        embed.color = 0x00ff00
+        embed.description = (
+            f"**{format_time(window_left)}** left in window\n"
+            f"{bar}\n"
+            f"Closes <t:{int(window_end.timestamp())}:R>"
+        )
+
+    return embed
+
+# ===========================
+#       MODERN DISCORD UI
+# ===========================
+
+class SpawnSoonView(discord.ui.View):
+    def __init__(self, boss_key: str):
+        super().__init__(timeout=3600)
+        self.boss_key = boss_key
+
+    @discord.ui.button(label="⏱️ Timer", style=discord.ButtonStyle.secondary)
+    async def timer_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await build_single_timer_embed(str(interaction.guild.id), self.boss_key)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="📋 Category", style=discord.ButtonStyle.primary)
+    async def category_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        category = CATEGORY_LOOKUP.get(self.boss_key)
+        if not category:
+            return await interaction.response.send_message("❌ Category not found.", ephemeral=True)
+
+        embeds = await build_category_embeds(interaction.guild, category)
+        await interaction.response.send_message(embeds=embeds[:10], ephemeral=True)
+
+
+class BossOpenView(discord.ui.View):
+    def __init__(self, boss_key: str):
+        super().__init__(timeout=3600)
+        self.boss_key = boss_key
+
+    @discord.ui.button(label="✅ Record Kill", style=discord.ButtonStyle.success)
+    async def record_kill_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        boss = BOSS_NAME_LOOKUP.get(self.boss_key)
+
+        if not boss:
+            return await interaction.response.send_message("❌ Boss not found.", ephemeral=True)
+
+        guild_id = str(interaction.guild.id)
+        now = discord.utils.utcnow()
+
+        try:
+            last_kill = await asyncio.get_event_loop().run_in_executor(
+                None, db_get_timer, guild_id, self.boss_key
+            )
+        except Exception as e:
+            return await interaction.response.send_message(f"❌ Database error: {e}", ephemeral=True)
+
+        if last_kill is not None:
+            if last_kill.tzinfo is None:
+                last_kill = last_kill.replace(tzinfo=now.tzinfo)
+
+            time_since = now - last_kill
+
+            if time_since < KILL_COOLDOWN:
+                remaining = KILL_COOLDOWN - time_since
+                return await interaction.response.send_message(
+                    f"⚠️ **{boss['name']}** was already killed **{format_time(time_since)}** ago.\n"
+                    f"Please wait `{format_time(remaining)}` before recording again.",
+                    ephemeral=True
+                )
+
+        try:
+            await asyncio.get_event_loop().run_in_executor(
+                None, db_upsert_timer, guild_id, self.boss_key, now
+            )
+            await asyncio.get_event_loop().run_in_executor(
+                None, db_delete_notified_prefix, f"{guild_id}_{self.boss_key}_"
+            )
+        except Exception as e:
+            return await interaction.response.send_message(f"❌ Database error: {e}", ephemeral=True)
+
+        log_event(f"Button Kill: {boss['name']} by {interaction.user.name}")
+
+        for child in self.children:
+            child.disabled = True
+
+        if interaction.message.embeds:
+            embed = interaction.message.embeds[0]
+            embed.color = 0x2ecc71
+            embed.add_field(
+                name="✅ Kill Recorded",
+                value=f"Recorded by {interaction.user.mention} at <t:{int(now.timestamp())}:t>",
+                inline=False
+            )
+        else:
+            embed = discord.Embed(
+                title="✅ Kill Recorded",
+                description=f"**{boss['name']}** recorded by {interaction.user.mention}",
+                color=0x2ecc71,
+                timestamp=now
+            )
+
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="⏱️ Timer", style=discord.ButtonStyle.secondary)
+    async def timer_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await build_single_timer_embed(str(interaction.guild.id), self.boss_key)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="📋 Category", style=discord.ButtonStyle.primary)
+    async def category_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        category = CATEGORY_LOOKUP.get(self.boss_key)
+        if not category:
+            return await interaction.response.send_message("❌ Category not found.", ephemeral=True)
+
+        embeds = await build_category_embeds(interaction.guild, category)
+        await interaction.response.send_message(embeds=embeds[:10], ephemeral=True)
+
+
+class BossCategorySelect(discord.ui.Select):
+    def __init__(self):
+        emoji_map = {
+            "Warden Bosses": "🛡️",
+            "Meteoric Bosses": "☄️",
+            "Frozen Bosses": "❄️",
+            "Dragonlord Bosses": "🐉",
+            "Exalted Dragonlord Bosses": "🔥",
+            "Mid Raids": "⚔️",
+            "Endgame Raids": "👑"
+        }
+
+        options = []
+
+        for cmd, info in CATEGORY_COMMANDS.items():
+            cat_name = info["category"]
+            options.append(
+                discord.SelectOption(
+                    label=cat_name,
+                    value=cat_name,
+                    description=f"View {cat_name} timers",
+                    emoji=emoji_map.get(cat_name, "📋")
+                )
+            )
+
+        super().__init__(
+            placeholder="Choose a boss category...",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        cat_name = self.values[0]
+        embeds = await build_category_embeds(interaction.guild, cat_name)
+
+        await interaction.response.send_message(
+            embeds=embeds[:10],
+            ephemeral=True
+        )
+
+
+class BossCategoryView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+        self.add_item(BossCategorySelect())
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+
+# ===========================
 #   ROLE NOTIFICATION HELPERS
 # ===========================
 
@@ -576,7 +887,7 @@ def get_role_mention_content(guild: discord.Guild, boss_key: str) -> str:
 #     BACKGROUND TASKS
 # ===========================
 
-@tasks.loop(seconds=60)
+@tasks.loop(seconds=15)
 async def check_spawns():
     if not SPAWN_DATA: return
     now = discord.utils.utcnow()
@@ -624,7 +935,8 @@ async def check_spawns():
                         )
                         await channel.send(
                             content=role_mention if role_mention else "",
-                            embed=embed
+                            embed=embed,
+                            view=SpawnSoonView(boss_key)
                         )
                         await asyncio.get_event_loop().run_in_executor(None, db_set_notified, key_soon)
                 elif next_spawn <= now <= window_end:
@@ -639,7 +951,8 @@ async def check_spawns():
                         )
                         await channel.send(
                             content=role_mention if role_mention else "",
-                            embed=embed
+                            embed=embed,
+                            view=BossOpenView(boss_key)
                         )
                         await asyncio.get_event_loop().run_in_executor(None, db_set_notified, key_open)
                 elif now > double_end:
@@ -893,6 +1206,7 @@ async def help_cmd(ctx, *, page: str = None):
             "desc": "View categories and spawn information",
             "fields": [
                 ("Category Commands", "`!warden` `!meteoric` `!frozen`\n`!dl` `!edl` `!midr` `!raids`", False),
+                ("!bosses", "Open interactive dropdown boss menu", True),
                 ("!all", "Show all available categories", True),
                 ("!list <category>", "Show detailed spawn data for a category", True),
                 ("!shortcuts", "View all boss name shortcuts", True)
@@ -1227,6 +1541,20 @@ async def editboss(ctx, *, args: str):
                 return await ctx.send(f"✅ **{b['name']}** spawn → `{dur_str}`")
     await ctx.send("❌ Not found in data")
 
+@bot.command(name="bosses", aliases=["menu", "bossmenu", "categories"])
+async def bosses_menu(ctx):
+    embed = discord.Embed(
+        title="📋 Boss Menu",
+        description=(
+            "Choose a boss category from the dropdown below.\n\n"
+            "This menu shows boss level, spawn/window time, live status, and progress bars."
+        ),
+        color=0x5865F2
+    )
+    embed.set_footer(text="You can still use !dl, !edl, !warden, !frozen, !raids, etc.")
+
+    await ctx.send(embed=embed, view=BossCategoryView())
+
 @bot.command(name="list")
 async def list_cat(ctx, *, cat: str = None):
     if not cat:
@@ -1240,8 +1568,12 @@ async def list_cat(ctx, *, cat: str = None):
             cat_name = info["category"]
             break
     if not cat_name or cat_name not in SPAWN_DATA:
-        return await ctx.send(f"❌ Category not found")
-    lines = [f"**{b['name']}** (Lv.{b.get('level', '?')})" for b in SPAWN_DATA[cat_name]]
+        return await ctx.send("❌ Category not found")
+    lines = [
+        f"**{b['name']}** (Lv.{b.get('level', '?')})\n"
+        f"`Spawn: {format_time(parse_duration(b.get('spawn', '0')))} | Window: {format_time(parse_duration(b.get('window', '0')))}`" 
+        for b in SPAWN_DATA[cat_name]
+    ]
     for chunk in split_embed_lines(lines):
         await ctx.send(embed=discord.Embed(title=f"📋 {cat_name}", description=chunk, color=0x3498db))
 
@@ -1257,40 +1589,9 @@ async def shortcuts(ctx):
 for cmd_name, info in CATEGORY_COMMANDS.items():
     @bot.command(name=cmd_name, aliases=info["aliases"])
     async def cmd(ctx, cat_name=info["category"]):
-        if not SPAWN_DATA or cat_name not in SPAWN_DATA: return await ctx.send("❌ Category not found")
-        guild_id = str(ctx.guild.id)
-        now = discord.utils.utcnow()
-        is_raid = cat_name in RAID_CATEGORIES
-        try:
-            guild_timers = await asyncio.get_event_loop().run_in_executor(
-                None, db_get_guild_timers, guild_id
-            )
-        except Exception:
-            guild_timers = {}
-            
-        lines = []
-        for boss in SPAWN_DATA[cat_name]:
-            key = boss["name"].lower()
-            level = boss.get("level", "?")
-            last_kill = guild_timers.get(key)
-            
-            spawn_dur = format_time(parse_duration(boss.get("spawn", "0")))
-            window_dur = format_time(parse_duration(boss.get("window", "0")))
-            
-            if last_kill is not None:
-                if last_kill.tzinfo is None:
-                    last_kill = last_kill.replace(tzinfo=now.tzinfo)
-                try:
-                    status = get_status(boss, last_kill, now, is_raid)
-                except Exception:
-                    status = "❌ Error"
-            else:
-                status = "❌ No timer"
-                
-            lines.append(f"**{boss['name']}** (Lv.{level})\n`Spawn: {spawn_dur} | Window: {window_dur}`\n{status}")
-            
-        for chunk in split_embed_lines(lines):
-            await ctx.send(embed=discord.Embed(title=f"📋 {cat_name} Status", description=chunk, color=0x3498db))
+        embeds = await build_category_embeds(ctx.guild, cat_name)
+        for embed in embeds:
+            await ctx.send(embed=embed)
 
 @bot.command(name='all')
 async def all_cmd(ctx):
