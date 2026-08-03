@@ -43,6 +43,7 @@ NOTIFIED_FILE = os.path.join(DATA_DIR, "notified.json")
 PERMISSIONS_FILE = os.path.join(DATA_DIR, "permissions.json")
 LOGS_FILE = os.path.join(DATA_DIR, "logs.json")
 ROLES_FILE = os.path.join(DATA_DIR, "roles.json")
+MUTES_FILE = os.path.join(DATA_DIR, "mutes.json")
 
 OWNER_USERNAME = "evanora0"
 ALLOWED_ROLES = {"dev", "moderator", "mod", "admin"}
@@ -207,6 +208,9 @@ ROLES_CACHE: Dict[str, Dict[str, str]] = {}
 # guild_id -> [user_id]
 PERMS_CACHE: Dict[str, List[str]] = {}
 
+# guild_id -> channel_id -> [mute_key]  (mute_key = boss_key or "cat:<category>")
+MUTES_CACHE: Dict[str, Dict[str, List[str]]] = {}
+
 
 # ===========================
 #       JSON HELPERS
@@ -274,6 +278,10 @@ def _save_roles() -> bool:
 
 def _save_permissions() -> bool:
     return _write_json(PERMISSIONS_FILE, PERMS_CACHE)
+
+
+def _save_mutes() -> bool:
+    return _write_json(MUTES_FILE, MUTES_CACHE)
 
 
 def load_caches():
@@ -363,11 +371,26 @@ def load_caches():
                         clean_users.append(u_key)
                 PERMS_CACHE[str(guild_id)] = clean_users
 
-    # 6. Logs
+    # 6. Mutes / hides
+    MUTES_CACHE.clear()
+    raw_mutes = _read_json(MUTES_FILE, {})
+    if isinstance(raw_mutes, dict):
+        for guild_id, channels in raw_mutes.items():
+            if not isinstance(channels, dict):
+                continue
+            clean_channels = {}
+            for channel_id, entries in channels.items():
+                if isinstance(entries, list):
+                    clean_channels[str(channel_id)] = [str(e) for e in entries]
+            if clean_channels:
+                MUTES_CACHE[str(guild_id)] = clean_channels
+
+    # 7. Logs
     raw_logs = _read_json(LOGS_FILE, [])
     logs_cache = [str(entry) for entry in raw_logs[-MAX_LOG_ENTRIES:]] if isinstance(raw_logs, list) else []
 
-    print(f"✅ Caches loaded: {len(TIMERS_CACHE)} timers, {sum(len(c) for c in CHANNELS_CACHE.values())} channels, {len(NOTIFIED_CACHE)} notification states")
+    hidden_total = sum(len(v) for ch in MUTES_CACHE.values() for v in ch.values())
+    print(f"✅ Caches loaded: {len(TIMERS_CACHE)} timers, {sum(len(c) for c in CHANNELS_CACHE.values())} channels, {len(NOTIFIED_CACHE)} notification states, {hidden_total} hidden entries")
 
 
 # ===========================
@@ -469,6 +492,97 @@ def clear_notifications_for_boss(boss_key: str, save: bool = True) -> int:
 def clear_all_notifications():
     NOTIFIED_CACHE.clear()
     _save_notified()
+
+
+# ===========================
+#     MUTE / HIDE STORAGE
+# ===========================
+
+def resolve_mute_target(query: str):
+    """Returns (mute_key, display_name). Supports categories and bosses."""
+    normalized = query.strip().casefold()
+
+    for command_name, info in CATEGORY_COMMANDS.items():
+        valid = {command_name.casefold(), info["category"].casefold(),
+                 *(alias.casefold() for alias in info["aliases"])}
+        if normalized in valid:
+            return f"cat:{info['category'].casefold()}", info["category"]
+
+    boss = find_boss(query)
+    if boss:
+        return boss["name"].casefold(), boss["name"]
+
+    return None, None
+
+
+def db_is_muted(guild_id: str, channel_id: str, boss_key: str) -> bool:
+    entries = MUTES_CACHE.get(str(guild_id), {}).get(str(channel_id))
+    if not entries:
+        return False
+    clean_key = boss_key.strip().casefold()
+    if clean_key in entries:
+        return True
+    category = CATEGORY_LOOKUP.get(clean_key)
+    if category and f"cat:{category.casefold()}" in entries:
+        return True
+    return False
+
+
+def db_add_mute(guild_id: str, channel_id: str, mute_key: str) -> bool:
+    guild_id, channel_id = str(guild_id), str(channel_id)
+    MUTES_CACHE.setdefault(guild_id, {}).setdefault(channel_id, [])
+    if mute_key in MUTES_CACHE[guild_id][channel_id]:
+        return False
+    MUTES_CACHE[guild_id][channel_id].append(mute_key)
+    _save_mutes()
+    return True
+
+
+def db_remove_mute(guild_id: str, channel_id: str, mute_key: str) -> bool:
+    guild_id, channel_id = str(guild_id), str(channel_id)
+    entries = MUTES_CACHE.get(guild_id, {}).get(channel_id)
+    if not entries or mute_key not in entries:
+        return False
+    entries.remove(mute_key)
+    if not entries:
+        MUTES_CACHE[guild_id].pop(channel_id, None)
+    if not MUTES_CACHE.get(guild_id):
+        MUTES_CACHE.pop(guild_id, None)
+    _save_mutes()
+    return True
+
+
+def db_get_mutes(guild_id: str, channel_id: str) -> List[str]:
+    return list(MUTES_CACHE.get(str(guild_id), {}).get(str(channel_id), []))
+
+
+def db_clear_mutes(guild_id: str, channel_id: str) -> int:
+    guild_id, channel_id = str(guild_id), str(channel_id)
+    entries = MUTES_CACHE.get(guild_id, {}).get(channel_id, [])
+    count = len(entries)
+    if count:
+        MUTES_CACHE[guild_id].pop(channel_id, None)
+        if not MUTES_CACHE.get(guild_id):
+            MUTES_CACHE.pop(guild_id, None)
+        _save_mutes()
+    return count
+
+
+def format_mute_entry(mute_key: str) -> str:
+    if mute_key.startswith("cat:"):
+        return f"📂 **{mute_key[4:].title()}** *(entire category)*"
+    boss = BOSS_NAME_LOOKUP.get(mute_key)
+    return f"⚔️ **{boss['name'] if boss else mute_key}**"
+
+
+def extract_channel(ctx, text: str):
+    """Pulls a #channel mention out of text. Returns (channel, remaining_text)."""
+    match = re.search(r"<#(\d+)>", text)
+    if not match:
+        return ctx.channel, text.strip()
+    channel = ctx.guild.get_channel(int(match.group(1)))
+    cleaned = text.replace(match.group(0), "").strip()
+    return (channel or ctx.channel), cleaned
 
 
 # ===========================
@@ -588,6 +702,22 @@ def critical_command():
         await ctx.send("🔒 **Permission Denied** — Owner, Mod, or Permitted only.")
         return False
     return commands.check(predicate)
+
+
+# ===========================
+#       DM RESTRICTION
+# ===========================
+
+@bot.check
+async def block_direct_messages(ctx):
+    # Allow everything inside servers
+    if ctx.guild is not None:
+        return True
+    # Allow the owner in DMs
+    if is_owner(ctx.author):
+        return True
+    # Silently deny everyone else
+    return False
 
 
 # ===========================
@@ -810,16 +940,22 @@ def get_role_mention_content(guild: Optional[discord.Guild], boss_key: str) -> s
 #       EMBED BUILDERS
 # ===========================
 
-async def build_category_embeds(guild: discord.Guild, category_name: str) -> List[discord.Embed]:
+async def build_category_embeds(guild: discord.Guild, channel_id: str, category_name: str) -> List[discord.Embed]:
     now = discord.utils.utcnow()
     if not SPAWN_DATA or category_name not in SPAWN_DATA:
         return [discord.Embed(title="❌ Category not found", description="This category does not exist in data.json.", color=0xE74C3C)]
 
     is_raid = category_name in RAID_CATEGORIES
+    guild_id = str(guild.id)
     lines = []
 
     for boss in SPAWN_DATA[category_name]:
         boss_key = get_boss_key(boss)
+
+        # Hide muted bosses from this channel's view
+        if db_is_muted(guild_id, channel_id, boss_key):
+            continue
+
         level = boss.get("level", "?")
         spawn_duration = get_spawn_duration(boss)
         window_duration = get_window_duration(boss)
@@ -839,6 +975,14 @@ async def build_category_embeds(guild: discord.Guild, category_name: str) -> Lis
             else: event_time = f"Closed <t:{int(window_end.timestamp())}:R>"
 
         lines.append(f"**{boss['name']}** `(Lv.{level})`\n`Spawn: {format_time(spawn_duration)} | Window: {format_time(window_duration)}`\n{status}\n🕒 {event_time}")
+
+    if not lines:
+        return [discord.Embed(
+            title=f"📋 {category_name}",
+            description="🔇 All bosses in this category are hidden in this channel.\nUse `!show <category>` to unhide them.",
+            color=0x95A5A6,
+            timestamp=now
+        )]
 
     chunks = split_embed_lines(lines)
     embeds = []
@@ -903,7 +1047,7 @@ class SpawnSoonView(discord.ui.View):
     async def category_button(self, interaction: discord.Interaction, _button: discord.ui.Button):
         if not (category := CATEGORY_LOOKUP.get(self.boss_key)) or not interaction.guild:
             return await interaction.response.send_message("❌ Category not found.", ephemeral=True)
-        await interaction.response.send_message(embeds=(await build_category_embeds(interaction.guild, category))[:10], ephemeral=True)
+        await interaction.response.send_message(embeds=(await build_category_embeds(interaction.guild, str(interaction.channel.id), category))[:10], ephemeral=True)
 
 
 class BossOpenView(discord.ui.View):
@@ -943,7 +1087,7 @@ class BossOpenView(discord.ui.View):
     async def category_button(self, interaction: discord.Interaction, _button: discord.ui.Button):
         if not (category := CATEGORY_LOOKUP.get(self.boss_key)) or not interaction.guild:
             return await interaction.response.send_message("❌ Category not found.", ephemeral=True)
-        await interaction.response.send_message(embeds=(await build_category_embeds(interaction.guild, category))[:10], ephemeral=True)
+        await interaction.response.send_message(embeds=(await build_category_embeds(interaction.guild, str(interaction.channel.id), category))[:10], ephemeral=True)
 
 
 class BossCategorySelect(discord.ui.Select):
@@ -963,13 +1107,29 @@ class BossCategorySelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         if not interaction.guild:
             return await interaction.response.send_message("❌ This menu can only be used in a server.", ephemeral=True)
-        await interaction.response.send_message(embeds=(await build_category_embeds(interaction.guild, self.values[0]))[:10], ephemeral=True)
+        await interaction.response.send_message(embeds=(await build_category_embeds(interaction.guild, str(interaction.channel.id), self.values[0]))[:10], ephemeral=True)
 
 
 class BossCategoryView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=300)
         self.add_item(BossCategorySelect())
+
+
+class TestNotifyView(discord.ui.View):
+    """Safe view for !testnotify — the kill button does NOT record a real kill."""
+    def __init__(self, boss_key: str, is_open: bool):
+        super().__init__(timeout=300)
+        self.boss_key = boss_key
+        self.is_open = is_open
+
+    @discord.ui.button(label="Record Kill (test)", emoji="✅", style=discord.ButtonStyle.success)
+    async def test_kill_button(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await interaction.response.send_message("✅ Button works! This was a test — no kill recorded.", ephemeral=True)
+
+    @discord.ui.button(label="Timer", emoji="⏱️", style=discord.ButtonStyle.secondary)
+    async def timer_button(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await interaction.response.send_message(embed=await build_single_timer_embed(self.boss_key), ephemeral=True)
 
 
 # ===========================
@@ -1029,6 +1189,9 @@ async def check_spawns():
             for channel_id in channel_ids:
                 notification_key = f"{guild_id}_{channel_id}_{boss_key}_{stage}"
                 if notification_key in NOTIFIED_CACHE: continue
+
+                # Skip channels where this boss/category is hidden
+                if db_is_muted(guild_id, channel_id, boss_key): continue
 
                 channel = bot.get_channel(int(channel_id))
                 if not channel:
@@ -1161,6 +1324,153 @@ async def test_ping(ctx, category: str = None):
 
 
 # ===========================
+#      HIDE / SHOW COMMANDS
+# ===========================
+
+@bot.command(name="hide", aliases=["mute"])
+@critical_command()
+async def hide_command(ctx, *, args: str = None):
+    if not args:
+        return await ctx.send("Usage: `!hide <boss or category> [#channel]`\nExamples: `!hide mordris` • `!hide dl` • `!hide prot #general`")
+    channel, query = extract_channel(ctx, args)
+    if not query:
+        return await ctx.send("❌ Specify a boss or category to hide.")
+    mute_key, display = resolve_mute_target(query)
+    if not mute_key:
+        return await ctx.send(f"❌ No boss or category found for `{query}`.")
+    if db_add_mute(ctx.guild.id, channel.id, mute_key):
+        log_event(f"Hide {display} in #{channel.name} by {ctx.author.name}")
+        await ctx.send(f"🔇 **{display}** is now hidden in {channel.mention} (no pings, not listed).")
+    else:
+        await ctx.send(f"ℹ️ **{display}** is already hidden in {channel.mention}.")
+
+
+@bot.command(name="show", aliases=["unmute"])
+@critical_command()
+async def show_command(ctx, *, args: str = None):
+    if not args:
+        return await ctx.send("Usage: `!show <boss or category> [#channel]`")
+    channel, query = extract_channel(ctx, args)
+    if not query:
+        return await ctx.send("❌ Specify a boss or category to unhide.")
+    mute_key, display = resolve_mute_target(query)
+    if not mute_key:
+        return await ctx.send(f"❌ No boss or category found for `{query}`.")
+    if db_remove_mute(ctx.guild.id, channel.id, mute_key):
+        log_event(f"Show {display} in #{channel.name} by {ctx.author.name}")
+        await ctx.send(f" **{display}** is visible again in {channel.mention}.")
+    else:
+        await ctx.send(f"⚠️ **{display}** was not hidden in {channel.mention}.")
+
+
+@bot.command(name="hidden", aliases=["muted", "hidelist", "mutelist"])
+async def hidden_command(ctx, channel: discord.TextChannel = None):
+    target = channel or ctx.channel
+    entries = db_get_mutes(ctx.guild.id, target.id)
+    if not entries:
+        return await ctx.send(f"👀 Nothing is hidden in {target.mention}.")
+    categories = [format_mute_entry(e) for e in entries if e.startswith("cat:")]
+    bosses = [format_mute_entry(e) for e in entries if not e.startswith("cat:")]
+    embed = discord.Embed(title=f"🔇 Hidden in #{target.name}", color=0x95A5A6)
+    if categories: embed.add_field(name="Categories", value="\n".join(categories), inline=False)
+    if bosses: embed.add_field(name="Bosses", value="\n".join(bosses), inline=False)
+    embed.set_footer(text=f"{len(entries)} hidden • !show <name> to unhide")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="unhideall", aliases=["unmuteall", "showall"])
+@critical_command()
+async def unhide_all_command(ctx, channel: discord.TextChannel = None):
+    target = channel or ctx.channel
+    count = db_clear_mutes(ctx.guild.id, target.id)
+    if count:
+        log_event(f"Cleared {count} hides in #{target.name} by {ctx.author.name}")
+        await ctx.send(f"🔊 Cleared **{count}** hidden entr{'y' if count == 1 else 'ies'} in {target.mention}.")
+    else:
+        await ctx.send(f"ℹ️ Nothing was hidden in {target.mention}.")
+
+
+# ===========================
+#       TEST COMMANDS
+# ===========================
+
+@bot.command(name="testnotify")
+@critical_command()
+async def test_notify_command(ctx, mode: str = "soon"):
+    mode = mode.casefold()
+    if mode not in {"soon", "open"}:
+        return await ctx.send("Usage: `!testnotify soon` or `!testnotify open`")
+
+    boss = find_boss("prot") or next(iter(BOSS_NAME_LOOKUP.values()), None)
+    if not boss:
+        return await ctx.send("❌ No boss data loaded.")
+
+    boss_key = get_boss_key(boss)
+    level = boss.get("level", "?")
+    now = discord.utils.utcnow()
+
+    if mode == "open":
+        embed = discord.Embed(
+            title="🟢 BOSS IS OPEN!",
+            description=f"**{boss['name']}** (Lv.{level}) is open now\nCloses <t:{int((now + timedelta(hours=2)).timestamp())}:R>\n*(test message — kill button is safe)*",
+            color=0x00FF00, timestamp=now
+        )
+    else:
+        embed = discord.Embed(
+            title="⚠️ Spawning Soon!",
+            description=f"**{boss['name']}** (Lv.{level}) will be open in **less than 5 minutes!**\nOpens <t:{int((now + timedelta(minutes=3)).timestamp())}:R>\n*(test message)*",
+            color=0xFFA500, timestamp=now
+        )
+
+    role_mention = get_role_mention_content(ctx.guild, boss_key)
+    await ctx.send(
+        content=role_mention or None,
+        embed=embed,
+        view=TestNotifyView(boss_key, mode == "open"),
+        allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False)
+    )
+    await ctx.send(f"🔔 Test `{mode}` notification sent. Role ping: {'✅ yes' if role_mention else '❌ no role configured'}.")
+
+
+@bot.command(name="diagnose", aliases=["selftest", "test"])
+@critical_command()
+async def diagnose_command(ctx):
+    guild_id = str(ctx.guild.id)
+    channel_ids = db_get_channels(guild_id)
+    current_configured = str(ctx.channel.id) in channel_ids
+
+    lines = [
+        f"🟢 Bot online as **{bot.user}**",
+        f"📡 Latency: **{round(bot.latency * 1000)}ms**",
+        f"📦 data.json: **{len(BOSS_NAME_LOOKUP)}** bosses loaded",
+        f"⏱️ Active timers: **{len(TIMERS_CACHE)}**",
+        f"📢 Channels configured: **{len(channel_ids)}** — current channel: {'✅ configured' if current_configured else '❌ NOT configured (run `!setchannel`)'}",
+    ]
+
+    role_lines = []
+    for category in ROLE_CATEGORIES:
+        role = resolve_role_for_category(ctx.guild, category)
+        role_lines.append(f"• {category}: {role.mention if role else '❌ none'}")
+    lines.append("🎭 **Roles:**\n" + "\n".join(role_lines))
+
+    hidden = db_get_mutes(guild_id, str(ctx.channel.id))
+    lines.append(f"🔇 Hidden in this channel: **{len(hidden)}**")
+
+    try:
+        test_path = os.path.join(DATA_DIR, ".write_test")
+        with open(test_path, "w") as f: f.write("ok")
+        os.remove(test_path)
+        lines.append("💾 /data volume: ✅ writable")
+    except Exception as e:
+        lines.append(f"💾 /data volume: ❌ {e}")
+
+    lines.append(f"🔁 check_spawns loop: {'✅ running' if check_spawns.is_running() else '❌ stopped'}")
+
+    embed = discord.Embed(title="🩺 Bot Diagnosis", description="\n".join(lines), color=0x2ECC71, timestamp=discord.utils.utcnow())
+    await ctx.send(embed=embed)
+
+
+# ===========================
 #         HELP COMMAND
 # ===========================
 
@@ -1181,354 +1491,25 @@ async def help_command(ctx, *, page: str = None):
         "lists": {
             "title": "📋 Boss Lists", "color": 0x9B59B6, "description": "Boss category and status commands.",
             "fields": [("Category Commands", "`!warden` `!meteoric` `!frozen`\n`!dl` `!edl` `!midr` `!raids`", False), ("!bosses", "Open the interactive category menu.", True), ("!all", "Show all available categories.", True), ("!list <category>", "Show category spawn information.", True), ("!shortcuts", "Show boss command shortcuts.", True)],
-            "footer": "Example: !list dl"
+            "footer": "Hidden bosses are filtered per channel."
         },
         "config": {
             "title": "⚙️ Configuration", "color": 0xE67E22, "description": "Notification configuration.",
-            "fields": [("🔒 !setchannel", "Add the current channel to notifications.", False), ("🔒 !removechannel [#channel]", "Remove a notification channel.", False), ("!channels", "List notification channels.", True), ("🔒 !setrole <category> @role", "Configure a notification role.\nExample: `!setrole dl @DL`", False), ("🔒 !unsetrole <category>", "Remove a manual role configuration.", False), ("!roles", "Show notification role configuration.", True), ("🔒 !editboss <boss> <time>", "Change a boss spawn duration.", False)],
-            "footer": "Supported role categories: dl, edl, midraid, raids"
+            "fields": [
+                ("🔒 !setchannel", "Add the current channel to notifications.", False),
+                ("🔒 !removechannel [#channel]", "Remove a notification channel.", False),
+                ("!channels", "List notification channels.", True),
+                ("🔒 !setrole <category> @role", "Configure a notification role.\nExample: `!setrole dl @DL`", False),
+                ("🔒 !hide <boss|category> [#ch]", "Hide a boss/category here (no pings, not listed).", False),
+                ("🔒 !show <boss|category> [#ch]", "Unhide a boss/category.", False),
+                ("!hidden [#channel]", "List what is hidden in a channel.", True),
+                ("🔒 !unhideall [#channel]", "Clear all hides in a channel.", True),
+                ("🔒 !testnotify [soon|open]", "Send a safe test notification here.", False),
+                ("🔒 !diagnose", "Run a configuration health check.", False),
+                ("🔒 !editboss <boss> <time>", "Change a boss spawn duration.", False)
+            ],
+            "footer": "Role categories: dl, edl, midraid, raids"
         },
         "admin": {
             "title": "🔐 Admin Commands", "color": 0xE74C3C, "description": "Access and bot management.",
-            "fields": [("Permission Levels", "👑 Owner\n🛡️ dev/moderator/mod/admin\n✅ Permitted users", False), ("!permit @user", "Grant critical command access.", True), ("!unpermit @user", "Remove critical command access.", True), ("!perms", "Show permitted users.", True), ("🔒 !reload", "Reload data.json.", True), ("🔒 !logs", "Show recent bot activity.", True), ("🔒 !backup", "Download the boss data backup.", True)],
-            "footer": "Use commands carefully."
-        }
-    }
-    normalized_page = (page or "").casefold()
-    page_key = "timers" if normalized_page in {"timer", "timers", "time"} else "lists" if normalized_page in {"list", "lists", "bosses"} else "config" if normalized_page in {"config", "setting", "settings", "setup"} else "admin" if normalized_page in {"admin", "perms", "permission", "permissions"} else "main"
-    page_data = pages[page_key]
-    embed = discord.Embed(title=page_data["title"], description=page_data["description"], color=page_data["color"])
-    for field_name, field_value, inline in page_data["fields"]: embed.add_field(name=field_name, value=field_value, inline=inline)
-    embed.set_footer(text=page_data["footer"])
-    await ctx.send(embed=embed)
-
-
-# ===========================
-#        MAIN COMMANDS
-# ===========================
-
-@bot.command(name="status")
-async def status_command(ctx):
-    access = "👑 Owner" if is_owner(ctx.author) else "🛡️ Mod" if has_allowed_role(ctx.author) else "✅ Permitted" if is_permitted_user(str(ctx.guild.id), str(ctx.author.id)) else "👤 User"
-    embed = discord.Embed(title="📊 Bot Status", color=0x1ABC9C)
-    embed.add_field(name="Ping", value=f"{round(bot.latency * 1000)}ms", inline=True)
-    embed.add_field(name="Bosses", value=str(len(BOSS_NAME_LOOKUP)), inline=True)
-    embed.add_field(name="Active Timers", value=str(len(TIMERS_CACHE)), inline=True)
-    embed.add_field(name="Notification Channels", value=str(len(CHANNELS_CACHE.get(str(ctx.guild.id), []))), inline=True)
-    embed.add_field(name="Your Access", value=access, inline=False)
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="reload")
-@critical_command()
-async def reload_command(ctx):
-    load_spawn_data()
-    log_event(f"Reloaded boss data by {ctx.author.name} in {ctx.guild.name}")
-    await ctx.send("✅ Boss data reloaded.")
-
-
-@bot.command(name="kill")
-async def kill_command(ctx, *, query: str):
-    if not (boss := find_boss(query)): return await ctx.send(f"❌ Boss not found: `{query}`")
-    boss_key = get_boss_key(boss)
-    now = discord.utils.utcnow()
-    if (last_kill := db_get_timer(boss_key)) is not None:
-        if timedelta(0) <= (time_since := now - ensure_utc(last_kill)) < KILL_COOLDOWN:
-            return await ctx.send(f"⚠️ **{boss['name']}** was already recorded **{format_time(time_since)}** ago.\nPlease wait `{format_time(KILL_COOLDOWN - time_since)}`.")
-    if not db_upsert_timer(boss_key, now): return await ctx.send("❌ The timer could not be saved.")
-    log_event(f"Kill: {boss['name']} by {ctx.author.name} in {ctx.guild.name}")
-    await ctx.send(f"✅ Kill recorded: **{boss['name']}** at <t:{int(now.timestamp())}:t>")
-
-
-@bot.command(name="set", aliases=["settime", "sett"])
-@critical_command()
-@commands.cooldown(1, 5, commands.BucketType.guild)
-async def set_timer_command(ctx, *, args: str):
-    parts = args.split(" ", 1)
-    if len(parts) < 2: return await ctx.send("❌ Format: `!set <boss> <time>`\nExample: `!set prot 2d 5h 30m`")
-    if not (boss := find_boss(parts[0])): return await ctx.send(f"❌ Boss not found: `{parts[0]}`")
-    if (desired_time := parse_duration(parts[1])).total_seconds() <= 0: return await ctx.send("❌ Invalid time. Examples: `2d 5h 30m`, `12h`, `30m`.")
-    now = discord.utils.utcnow()
-    if not db_upsert_timer(get_boss_key(boss), now + desired_time - get_spawn_duration(boss)): return await ctx.send("❌ The timer could not be saved.")
-    log_event(f"Set: {boss['name']} to {format_time(desired_time)} by {ctx.author.name} in {ctx.guild.name}")
-    await ctx.send(f"✅ **{boss['name']}** set to **{format_time(desired_time)}**")
-
-
-@bot.command(name="timer")
-async def timer_command(ctx, *, query: str):
-    if not (boss := find_boss(query)): return await ctx.send("❌ Boss not found.")
-    await ctx.send(embed=await build_single_timer_embed(get_boss_key(boss)))
-
-
-@bot.command(name="next")
-async def next_command(ctx):
-    if not TIMERS_CACHE: return await ctx.send("❌ No timers set.")
-    now = discord.utils.utcnow()
-    upcoming = []
-    for boss_key, last_kill in TIMERS_CACHE.items():
-        if not (boss := BOSS_NAME_LOOKUP.get(boss_key)): continue
-        spawn_duration = get_spawn_duration(boss)
-        if (remaining := ensure_utc(last_kill) + spawn_duration - now).total_seconds() > 0: upcoming.append((remaining, boss, spawn_duration))
-    if not upcoming: return await ctx.send("🟢 All tracked bosses are open or passed.")
-    upcoming.sort(key=lambda item: item[0])
-
-    lines = []
-    for index, (remaining, boss, spawn_duration) in enumerate(upcoming[:5]):
-        progress = ((spawn_duration - remaining).total_seconds() / total * 100) if (total := spawn_duration.total_seconds()) > 0 else 100.0
-        medal = "🥇" if index == 0 else "🥈" if index == 1 else "🥉" if index == 2 else "▫️"
-        lines.append(f"{medal} **{boss['name']}** `Lv.{boss.get('level', '?')}`\n⏳ {format_time(remaining)}\n{make_progress_bar(progress, length=8)}")
-    await ctx.send(embed=discord.Embed(title="⏭️ Next Bosses", description="\n\n".join(lines), color=0xE67E22, timestamp=now))
-
-
-@bot.command(name="up")
-async def up_command(ctx):
-    now = discord.utils.utcnow()
-    open_bosses = []
-    for boss_key, last_kill in TIMERS_CACHE.items():
-        if not (boss := BOSS_NAME_LOOKUP.get(boss_key)): continue
-        last_kill = ensure_utc(last_kill)
-        next_spawn = last_kill + get_spawn_duration(boss)
-        if next_spawn <= now <= (window_end := next_spawn + get_window_duration(boss)): open_bosses.append((window_end, boss))
-    if not open_bosses: return await ctx.send("❌ No bosses are currently open.")
-    open_bosses.sort(key=lambda item: item[0])
-    lines = [f"🟢 **{boss['name']}** `Lv.{boss.get('level', '?')}`\nCloses <t:{int(window_end.timestamp())}:R>" for window_end, boss in open_bosses]
-    await ctx.send(embed=discord.Embed(title="🟢 Currently Open", description="\n\n".join(lines), color=0x00FF00, timestamp=now))
-
-
-@bot.command(name="clear")
-@critical_command()
-async def clear_command(ctx, *, query: str):
-    if not (boss := find_boss(query)): return await ctx.send(f"❌ Boss not found: `{query}`")
-    boss_key = get_boss_key(boss)
-    if db_get_timer(boss_key) is None: return await ctx.send(f"❌ No timer exists for **{boss['name']}**.")
-
-    view = ConfirmView(ctx)
-    view.message = await ctx.send(f"Delete the timer for **{boss['name']}**?", view=view)
-    await view.wait()
-    if view.value is True:
-        if db_delete_timer(boss_key):
-            log_event(f"Clear: {boss['name']} by {ctx.author.name} in {ctx.guild.name}")
-            message = f"🗑️ Deleted **{boss['name']}**."
-        else: message = f"❌ No timer exists for **{boss['name']}**."
-    elif view.value is False: message = "❌ Cancelled."
-    else: message = "⏱️ Timed out."
-
-    try: await view.message.edit(content=message, view=None)
-    except discord.HTTPException: await ctx.send(message)
-
-
-@bot.command(name="reset")
-@critical_command()
-async def reset_command(ctx):
-    view = ConfirmView(ctx)
-    view.message = await ctx.send("⚠️ Delete **ALL** boss timers?", view=view)
-    await view.wait()
-    if view.value is True:
-        count = db_delete_all_timers()
-        if count: log_event(f"Reset all timers by {ctx.author.name} in {ctx.guild.name} ({count})")
-        message = f"🗑️ Reset **{count}** timers."
-    elif view.value is False: message = "❌ Cancelled."
-    else: message = "⏱️ Timed out."
-
-    try: await view.message.edit(content=message, view=None)
-    except discord.HTTPException: await ctx.send(message)
-
-
-@bot.command(name="editboss")
-@critical_command()
-async def edit_boss_command(ctx, *, args: str):
-    global SPAWN_DATA
-    parts = args.split(" ", 1)
-    if len(parts) < 2: return await ctx.send("❌ Format: `!editboss <boss> <time>`")
-    if not (boss := find_boss(parts[0])): return await ctx.send(f"❌ Boss not found: `{parts[0]}`")
-    if (new_duration := parse_duration(parts[1])).total_seconds() <= 0: return await ctx.send("❌ Invalid duration.")
-
-    duration_text = f"{new_duration.days}d {new_duration.seconds // 3600}h {(new_duration.seconds % 3600) // 60}m"
-    boss_key = get_boss_key(boss)
-    updated = False
-
-    for bosses in SPAWN_DATA.values():
-        if not isinstance(bosses, list): continue
-        for stored_boss in bosses:
-            if str(stored_boss.get("name", "")).casefold() == boss_key:
-                stored_boss["spawn"] = duration_text
-                updated = True
-                break
-        if updated: break
-
-    if not updated: return await ctx.send("❌ Boss was not found in data.json.")
-    if not save_json(DATA_FILE, SPAWN_DATA): return await ctx.send("❌ Could not save data.json.")
-    SPAWN_DURATION_CACHE[boss_key] = new_duration
-    log_event(f"Edit: {boss['name']} spawn changed to {duration_text} by {ctx.author.name} in {ctx.guild.name}")
-    await ctx.send(f"✅ **{boss['name']}** spawn time changed to `{duration_text}`.")
-
-
-# ===========================
-#        BOSS MENUS
-# ===========================
-
-@bot.command(name="bosses", aliases=["menu", "bossmenu", "categories"])
-async def bosses_menu_command(ctx):
-    embed = discord.Embed(title="📋 Boss Menu", description="Choose a category from the dropdown below.\n\nThe menu shows levels, spawn times, windows, live status, and progress.", color=0x5865F2)
-    embed.set_footer(text="You can also use !warden, !frozen, !dl, !edl, !midr, or !raids.")
-    await ctx.send(embed=embed, view=BossCategoryView())
-
-
-@bot.command(name="list")
-async def list_category_command(ctx, *, category_query: str = None):
-    if not category_query:
-        embed = discord.Embed(title="📚 Boss Categories", color=0x9B59B6)
-        for command_name, info in CATEGORY_COMMANDS.items(): embed.add_field(name=f"!{command_name}", value=info["category"], inline=True)
-        return await ctx.send(embed=embed)
-
-    normalized = category_query.casefold()
-    category_name = None
-    for command_name, info in CATEGORY_COMMANDS.items():
-        if normalized in {command_name.casefold(), info["category"].casefold(), *(alias.casefold() for alias in info["aliases"])}:
-            category_name = info["category"]
-            break
-
-    if not category_name or not SPAWN_DATA or category_name not in SPAWN_DATA: return await ctx.send("❌ Category not found.")
-    lines = [f"**{boss['name']}** `Lv.{boss.get('level', '?')}`\n`Spawn: {format_time(get_spawn_duration(boss))} | Window: {format_time(get_window_duration(boss))}`" for boss in SPAWN_DATA[category_name]]
-    for chunk in split_embed_lines(lines): await ctx.send(embed=discord.Embed(title=f"📋 {category_name}", description=chunk, color=0x3498DB))
-
-
-@bot.command(name="shortcuts")
-async def shortcuts_command(ctx):
-    grouped = defaultdict(list)
-    for shortcut, boss_name in BOSS_SHORTCUTS.items(): grouped[boss_name].append(f"`{shortcut}`")
-    lines = [f"**{boss_name}**: {', '.join(shortcuts)}" for boss_name, shortcuts in grouped.items()]
-    for chunk in split_embed_lines(lines): await ctx.send(embed=discord.Embed(title="⚡ Boss Shortcuts", description=chunk, color=0xE67E22))
-
-
-def create_category_handler(category_name: str):
-    async def category_handler(ctx):
-        for embed in await build_category_embeds(ctx.guild, category_name): await ctx.send(embed=embed)
-    return category_handler
-
-
-for command_name, command_info in CATEGORY_COMMANDS.items():
-    bot.command(name=command_name, aliases=command_info["aliases"])(create_category_handler(command_info["category"]))
-
-
-@bot.command(name="all")
-async def all_categories_command(ctx):
-    embed = discord.Embed(title="📚 Boss Categories", color=0x9B59B6)
-    for command_name, info in CATEGORY_COMMANDS.items(): embed.add_field(name=f"!{command_name}", value=info["category"], inline=True)
-    embed.set_footer(text="Use !bosses for the interactive menu.")
-    await ctx.send(embed=embed)
-
-
-# ===========================
-#      CHANNEL COMMANDS
-# ===========================
-
-@bot.command(name="setchannel", aliases=["addchannel"])
-@critical_command()
-async def set_channel_command(ctx):
-    added = db_add_channel(str(ctx.guild.id), str(ctx.channel.id))
-    total = len(db_get_channels(str(ctx.guild.id)))
-    if added:
-        log_event(f"Added channel {ctx.channel.id} by {ctx.author.name} in {ctx.guild.name}")
-        await ctx.send(f"✅ Added {ctx.channel.mention} to notifications.\n**{total}** notification channel(s) configured.")
-    else: await ctx.send(f"ℹ️ {ctx.channel.mention} is already configured.\n**{total}** notification channel(s) configured.")
-
-
-@bot.command(name="removechannel", aliases=["unsetchannel", "delchannel"])
-@critical_command()
-async def remove_channel_command(ctx, channel: discord.TextChannel = None):
-    target = channel or ctx.channel
-    if db_remove_channel(str(ctx.guild.id), str(target.id)):
-        log_event(f"Removed channel {target.id} by {ctx.author.name} in {ctx.guild.name}")
-        await ctx.send(f"🗑️ Removed {target.mention} from notifications.")
-    else: await ctx.send(f"⚠️ {target.mention} was not in the notification channel list.")
-
-
-@bot.command(name="channels")
-async def channels_command(ctx):
-    if not (channel_ids := db_get_channels(str(ctx.guild.id))):
-        return await ctx.send("❌ No notification channels configured.\nUse `!setchannel` in each channel that should receive notifications.")
-    lines = [f"• {channel.mention}" if (channel := bot.get_channel(int(cid))) else f"• `{cid}` *(unavailable or deleted)*" for cid in channel_ids]
-    embed = discord.Embed(title="📢 Notification Channels", description="\n".join(lines), color=0x5865F2)
-    embed.set_footer(text=f"{len(channel_ids)} channel(s) configured")
-    await ctx.send(embed=embed)
-
-
-# ===========================
-#      LOGS AND BACKUP
-# ===========================
-
-@bot.command(name="logs")
-@critical_command()
-async def logs_command(ctx):
-    global logs_cache
-    if not logs_cache: logs_cache = db_get_recent_logs()
-    if not logs_cache: return await ctx.send("📜 No activity has been recorded.")
-    description = "\n".join(logs_cache[-20:])
-    embed = discord.Embed(title="📜 Bot Activity Log", description=description[-4000:] if len(description) > 4000 else description, color=0x7289DA)
-    embed.set_footer(text=f"Showing the latest 20 of {len(logs_cache)} entries")
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="backup")
-@critical_command()
-async def backup_command(ctx):
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        if os.path.exists(DATA_FILE): archive.write(DATA_FILE, arcname="data.json")
-    buffer.seek(0)
-    await ctx.send("📦 Boss data backup:", file=discord.File(buffer, filename="backup.zip"))
-
-
-# ===========================
-#           EVENTS
-# ===========================
-
-@bot.event
-async def on_ready():
-    global BOT_INITIALIZED
-    print(f"✅ Online: {bot.user}")
-    if not BOT_INITIALIZED:
-        load_spawn_data()
-        load_caches()
-        BOT_INITIALIZED = True
-    if not check_spawns.is_running(): check_spawns.start()
-    if not cleanup_loop.is_running(): cleanup_loop.start()
-
-
-@bot.event
-async def on_command_error(ctx, error):
-    if isinstance(error, (commands.CommandNotFound, commands.CheckFailure)): return
-    if isinstance(error, commands.CommandOnCooldown): return await ctx.send(f"⏳ Please wait `{error.retry_after:.1f}s`.")
-    if isinstance(error, commands.MissingRequiredArgument): return await ctx.send("❌ A required argument is missing. Use `!help` for command examples.")
-    if isinstance(error, commands.BadArgument): return await ctx.send("❌ Invalid command argument. Check the role, channel, boss name, or time.")
-    if isinstance(error, commands.NoPrivateMessage): return await ctx.send("❌ This command can only be used in a server.")
-    print(f"❌ Command error: {getattr(error, 'original', error)}")
-
-
-# ===========================
-#          SHUTDOWN
-# ===========================
-
-async def shutdown():
-    try:
-        _save_timers()
-        _save_channels()
-        _save_notified()
-        _save_roles()
-        _save_permissions()
-    except Exception as error: print(f"⚠️ Shutdown save error: {error}")
-    await bot.close()
-
-
-if sys.platform != "win32":
-    try:
-        event_loop = asyncio.get_event_loop()
-        for system_signal in (signal.SIGINT, signal.SIGTERM):
-            event_loop.add_signal_handler(system_signal, lambda: asyncio.create_task(shutdown()))
-    except Exception: pass
-
-
-token = os.getenv("TOKEN")
-if not token: raise RuntimeError("TOKEN environment variable is not set")
-bot.run(token)
+            "fields": [("Permission Levels", "👑 Owner\n🛡️ dev/moderator/mod/admin\n✅ Permitted users", False), ("!permit @user", "Grant critical command access.", True), ("!unpermit @user", "Remove critical command access.", True), ("!perms", "Show permitted users.", True), ("🔒 !reload", "Reload data.json.", True), ("🔒 !logs", "Show recent bot activity.",
