@@ -1902,4 +1902,3 @@ token = os.getenv("TOKEN")
 if not token:
     raise RuntimeError("TOKEN environment variable is not set")
 bot.run(token)
-```
